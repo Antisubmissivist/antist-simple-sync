@@ -1,0 +1,58 @@
+import { DurableObject } from "cloudflare:workers";
+import { type Message, pack, unpack } from "../src/core/wire.ts";
+import { type Sql, Store } from "./store.ts";
+
+interface Env { VAULT: DurableObjectNamespace<VaultObject>; ACCESS_TOKEN: string }
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const op = /^\/v1\/(\w+)$/.exec(url.pathname)?.[1];
+    if (op === undefined || request.method !== "POST") return new Response("not found", { status: 404 });
+    if (!(await allowed(request.headers.get("authorization") ?? "", env.ACCESS_TOKEN))) {
+      return new Response("not allowed", { status: 401 });
+    }
+    return env.VAULT.get(env.VAULT.idFromName("main")).fetch(request);
+  },
+};
+
+async function allowed(header: string, token: string | undefined): Promise<boolean> {
+  if (!token) return false;
+  const digest = (s: string) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return crypto.subtle.timingSafeEqual(await digest(header), await digest(`Bearer ${token}`));
+}
+
+export class VaultObject extends DurableObject<Env> {
+  private readonly store: Store;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const toBytes = (v: unknown) => (v instanceof ArrayBuffer ? new Uint8Array(v) : v);
+    const sql: Sql = {
+      run: <T>(query: string, ...params: (string | number | null | Uint8Array)[]) =>
+        ctx.storage.sql.exec(query, ...params).toArray()
+          .map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, toBytes(v)])) as T),
+      transaction: (work) => ctx.storage.transactionSync(work),
+    };
+    this.store = new Store(sql);
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const op = new URL(request.url).pathname.split("/").pop()!;
+    let message: Message<unknown>;
+    try {
+      message = unpack(new Uint8Array(await request.arrayBuffer()));
+    } catch {
+      return new Response("bad message", { status: 400 });
+    }
+    try {
+      const { header, blobs } = this.store.handle(op, message);
+      return new Response(pack(header, blobs), {
+        headers: { "content-type": "application/octet-stream", "x-now": String(Date.now()) },
+      });
+    } catch (e) {
+      console.error(op, e);
+      return new Response(e instanceof Error ? e.message : "failed", { status: 500 });
+    }
+  }
+}

@@ -1,0 +1,8 @@
+node_modules/
+main.js
+data.json
+.env*
+.dev.vars
+dist/
+.wrangler/
+连接码.txt

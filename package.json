@@ -1,0 +1,27 @@
+{
+  "name": "quiet-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-force-exit test/merge.test.ts test/random.test.ts test/state.test.ts test/engine.test.ts test/regress.test.ts test/plugin.test.ts test/chaos.test.ts",
+    "check": "tsc && tsc -p server",
+    "build": "esbuild src/plugin/main.ts --bundle --format=cjs --target=es2021 --external:obsidian --outfile=main.js && node -e \"fs.mkdirSync('dist',{recursive:true});for(const f of ['main.js','manifest.json'])fs.copyFileSync(f,'dist/'+f)\"",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261229.1",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "eslint-plugin-obsidianmd": "^0.6.0",
+    "fake-indexeddb": "^6.2.9",
+    "obsidian": "^1.16.0",
+    "qrcode-generator": "^2.0.4",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.79.0",
+    "wrangler": "^4.177.0"
+  },
+  "license": "MIT",
+  "author": "Antist"
+}
