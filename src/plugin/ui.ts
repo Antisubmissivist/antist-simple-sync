@@ -2,13 +2,13 @@ import { type App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
 import qrcode from "qrcode-generator";
 import type { Held, OldVersion } from "../core/engine.ts";
 import { isText } from "../core/resolve.ts";
-import type QuietSync from "./main.ts";
+import type SimpleSync from "./main.ts";
 import { explain } from "./main.ts";
 
 export class SettingTab extends PluginSettingTab {
-  private readonly plugin: QuietSync;
+  private readonly plugin: SimpleSync;
 
-  constructor(plugin: QuietSync) {
+  constructor(plugin: SimpleSync) {
     super(plugin.app, plugin);
     this.plugin = plugin;
   }
@@ -48,7 +48,7 @@ export class SettingTab extends PluginSettingTab {
 }
 
 /** With a code from a QR code only the password is left to fill in. */
-function connectForm(plugin: QuietSync, containerEl: HTMLElement, given: string, connected: () => void): void {
+function connectForm(plugin: SimpleSync, containerEl: HTMLElement, given: string, connected: () => void): void {
   let code = given;
   let password = "";
   if (given === "") {
@@ -76,7 +76,7 @@ function connectForm(plugin: QuietSync, containerEl: HTMLElement, given: string,
 
 /** Opened by scanning the QR code. */
 export class ConnectModal extends Modal {
-  constructor(plugin: QuietSync, code: string) {
+  constructor(plugin: SimpleSync, code: string) {
     super(plugin.app);
     this.setTitle("连接这台设备");
     connectForm(plugin, this.contentEl, code, () => {
@@ -87,12 +87,12 @@ export class ConnectModal extends Modal {
 }
 
 class InviteModal extends Modal {
-  constructor(plugin: QuietSync) {
+  constructor(plugin: SimpleSync) {
     super(plugin.app);
     this.setTitle("连接手机或其他电脑");
     this.contentEl.createEl("p", { text: "那台设备先装好这个插件，再用它的相机扫这个码，点弹出的提示，填上同一个密码。" });
     const qr = qrcode(0, "M");
-    qr.addData(`obsidian://quiet-sync?code=${encodeURIComponent(plugin.code)}`);
+    qr.addData(`obsidian://simple-sync?code=${encodeURIComponent(plugin.code)}`);
     qr.make();
     const size = qr.getModuleCount();
     const box = this.contentEl.createEl("canvas", { attr: { style: "display: block; margin: 0 auto; width: 260px; max-width: 100%; image-rendering: pixelated;" } });
@@ -152,7 +152,7 @@ function askJoin(app: App, cloud: number, here: number): Promise<boolean> {
 }
 
 export class DeletionModal extends Modal {
-  constructor(plugin: QuietSync, here: Held[], there: Held[]) {
+  constructor(plugin: SimpleSync, here: Held[], there: Held[]) {
     super(plugin.app);
     const all = [...here, ...there];
     this.setTitle(`要删掉 ${all.length} 篇笔记吗？`);
@@ -178,9 +178,9 @@ export class DeletionModal extends Modal {
 const REASONS = { replaced: "两边都改过，这是被换下来的", merged: "两边都改过，这是合并之前的", earlier: "较早的版本", deleted: "被删除", shrunk: "内容一下子变了大半，这是之前的", outdated: "被更旧的文件盖掉了，这是较新的" } as const;
 
 class HistoryModal extends Modal {
-  private readonly plugin: QuietSync;
+  private readonly plugin: SimpleSync;
 
-  constructor(plugin: QuietSync) {
+  constructor(plugin: SimpleSync) {
     super(plugin.app);
     this.plugin = plugin;
   }

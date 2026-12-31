@@ -169,7 +169,7 @@ export class Notes implements Local {
         // from where it could be taken back should something have appeared in it just now.
         await this.app.fileManager.trashFile(f);
       } catch (e) {
-        console.warn("[quiet-sync] an empty folder stayed", f.path, e); // harmless: the note itself is done
+        console.warn("[simple-sync] an empty folder stayed", f.path, e); // harmless: the note itself is done
         return;
       }
       f = parent;

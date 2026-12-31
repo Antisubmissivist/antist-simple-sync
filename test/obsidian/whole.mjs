@@ -17,7 +17,7 @@ cpSync(source, join(root, "pc/vault"), { recursive: true });
 const pc = await launch("pc", 9361, root);
 const phone = await launch("phone", 9362, root);
 try {
-  for (const d of [pc, phone]) await d.run(() => { window.app.saveLocalStorage("quiet-sync-auto", "off"); });
+  for (const d of [pc, phone]) await d.run(() => { window.app.saveLocalStorage("simple-sync-auto", "off"); });
   assert.equal(await connect(pc, code(url, token), "整个笔记库的密码"), null);
   assert.equal(await connect(phone, code(url, token), "整个笔记库的密码"), null);
   console.log(at(), "Obsidian sees", await pc.run(() => window.app.vault.getFiles().length), "files");
@@ -56,7 +56,7 @@ try {
     if (i % 2 === 0) await write(pc, "内存测试.md", `第 ${i} 次\n`.repeat(50));
     if (i % 2 === 0) await sync(pc);
     // several at once, like the timer and an edit arriving together
-    await phone.run(() => { const { engine } = window.app.plugins.plugins["quiet-sync"]; void engine.sync(); void engine.sync(); });
+    await phone.run(() => { const { engine } = window.app.plugins.plugins["simple-sync"]; void engine.sync(); void engine.sync(); });
     const r = await sync(phone);
     assert.ok(!r.error && r.errors.length === 0, JSON.stringify(r));
     if (i % 50 === 0) console.log(at(), `memory after ${i}:`, await memory(phone));

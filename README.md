@@ -1,4 +1,4 @@
-# Quiet Sync
+# Simple Sync
 
 Keeps the notes in your vault the same on your computer and your phone, through storage that belongs to you. The interface is in Chinese.
 
@@ -9,7 +9,7 @@ Keeps the notes in your vault the same on your computer and your phone, through 
 
 ## What it needs, and what it connects to
 
-- **Your own Cloudflare account.** The plugin talks only to the small server in the `server` folder, which you put into your account. There is no server of the author, no telemetry and no advertising.
+- **Your own Cloudflare account.** The plugin talks only to the small server in the `server` folder, which you put into your account. There is no server of the author, no telemetry and no advertising. It has nothing to do with the plugin called SimpleSync, which uses a server of its own.
 - Cloudflare's [free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/) was enough in testing: the first upload of 4,600 files used 28% of one day's free writes. Cloudflare also sells paid plans; the plugin does not need one.
 - The connection data and the key are kept in Obsidian's secret storage. What the device remembers about earlier syncs is kept outside the vault.
 

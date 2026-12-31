@@ -1,6 +1,6 @@
 {
-  "name": "quiet-sync",
-  "version": "1.0.1",
+  "name": "simple-sync",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "scripts": {

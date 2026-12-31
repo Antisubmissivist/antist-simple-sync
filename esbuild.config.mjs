@@ -2,8 +2,8 @@ import { copyFileSync, mkdirSync } from "node:fs";
 import { build } from "esbuild";
 
 const banner = `/*
-Quiet Sync. Copyright (c) 2027 Antist. MIT License.
-Source: https://github.com/Antisubmissivist/quiet-sync
+Simple Sync. Copyright (c) 2027 Antist. MIT License.
+Source: https://github.com/Antisubmissivist/simple-sync
 
 This file includes QR Code Generator for JavaScript.
 Copyright (c) 2009 Kazuhiko Arase. URL: http://www.d-project.com/
