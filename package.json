@@ -1,12 +1,12 @@
 {
   "name": "quiet-sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "scripts": {
     "test": "node --test --test-force-exit test/merge.test.ts test/random.test.ts test/state.test.ts test/engine.test.ts test/regress.test.ts test/plugin.test.ts test/chaos.test.ts",
     "check": "tsc && tsc -p server",
-    "build": "esbuild src/plugin/main.ts --bundle --format=cjs --target=es2021 --external:obsidian --outfile=main.js && node -e \"fs.mkdirSync('dist',{recursive:true});for(const f of ['main.js','manifest.json'])fs.copyFileSync(f,'dist/'+f)\"",
+    "build": "node esbuild.config.mjs",
     "lint": "eslint ."
   },
   "devDependencies": {

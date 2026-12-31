@@ -1,7 +1,7 @@
 {
   "id": "quiet-sync",
   "name": "Quiet Sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minAppVersion": "1.11.4",
   "description": "Keep notes on your computer and phone the same through your own Cloudflare account. Encrypted on your device, with automatic merging and no conflict copies.",
   "author": "Antist",

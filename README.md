@@ -59,4 +59,4 @@ Rules that every change has to keep:
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The plugin includes [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) by Kazuhiko Arase, also under the MIT license.
