@@ -1,4 +1,4 @@
-import { debounce, Notice, Platform, Plugin, requestUrl } from "obsidian";
+import { debounce, getLanguage, Notice, Platform, Plugin, requestUrl } from "obsidian";
 import { Cloud, CloudError, Offline, type Transport } from "../core/cloud.ts";
 import { createSetup, fromBase64, KeyChanged, newId, openVault, toBase64, unlock, WrongPassword } from "../core/crypto.ts";
 import { Engine, type Report } from "../core/engine.ts";
@@ -6,6 +6,10 @@ import { MemoryLost, openState, type State } from "../core/state.ts";
 import { MESSAGE_SIZE, type Setup } from "../core/wire.ts";
 import { isNote, Notes } from "./notes.ts";
 import { ConnectModal, DeletionModal, SettingTab } from "./ui.ts";
+import { wordsFor, type Words } from "./words.ts";
+
+/** Obsidian starts anew when its language is changed, and this with it. */
+export const t = wordsFor(getLanguage());
 
 const SECRET = "antist-simple-sync";
 const EVERY = 60_000;
@@ -31,7 +35,7 @@ export interface Questions {
 
 export default class SimpleSync extends Plugin {
   engine: Engine | null = null;
-  status = "还没连接";
+  status = t.notConnected;
   onStatus: () => void = () => {};
 
   private state: (State & { close(): void }) | null = null;
@@ -46,10 +50,10 @@ export default class SimpleSync extends Plugin {
     this.notes = new Notes(this.app);
     this.tab = new SettingTab(this);
     this.addSettingTab(this.tab);
-    this.addCommand({ id: "sync", name: "立即同步", callback: () => void this.sync(true) });
+    this.addCommand({ id: "sync", name: t.syncNow, callback: () => void this.sync(true) });
     // From the QR code that a connected device shows: obsidian://antist-simple-sync?code=...
     this.registerObsidianProtocolHandler("antist-simple-sync", ({ code }) => {
-      if (this.connected) new Notice("这台设备已经连接好了。");
+      if (this.connected) new Notice(t.alreadyConnected);
       else new ConnectModal(this, code ?? "").open();
     });
     if (Platform.isDesktop) {
@@ -103,28 +107,26 @@ export default class SimpleSync extends Plugin {
       ({ url, token } = JSON.parse(new TextDecoder().decode(fromBase64(code.trim()))) as Connection);
       if (!/^https?:\/\//.test(url) || !token) throw new Error();
     } catch {
-      return "连接码不完整，请重新复制一遍。";
+      return t.codeIncomplete;
     }
-    if (this.notes.inICloud) {
-      return "这个笔记库放在 iCloud 里，iPhone 会为了省空间把笔记挪走，看起来就像被删了。请在 Obsidian 里新建一个笔记库，关掉“存储在 iCloud”，再连接。";
-    }
+    if (this.notes.inICloud) return t.inICloud;
     try {
       const cloud = new Cloud(this.transport({ url, token }));
       const { header } = await cloud.call("hello", { marks: [] });
       let { setup } = header;
       if (setup === null) {
-        if (password.length < 8) return "密码至少要 8 位。";
-        if (!(await ask.sameAgain())) return "两次输入的密码不一样，再试一次。";
+        if (password.length < 8) return t.passwordShort;
+        if (!(await ask.sameAgain())) return t.passwordsDiffer;
         const mine = await createSetup(password);
         setup = (await cloud.call("setup", { setup: mine.setup })).header.setup;
       }
       const dataKey = await unlock(password, setup);
       const here = this.app.vault.getFiles().length;
-      if (header.notes > 0 && here > 0 && !(await ask.join(header.notes, here))) return "没有连接，什么都没动。";
+      if (header.notes > 0 && here > 0 && !(await ask.join(header.notes, here))) return t.notJoined;
       this.app.secretStorage.setSecret(SECRET, JSON.stringify({ url, token, dataKey: toBase64(dataKey), setup } satisfies Connection));
       this.app.saveLocalStorage("antist-simple-sync-connected", "yes");
     } catch (e) {
-      if (e instanceof WrongPassword) return "密码不对。笔记没有任何改动，请换个密码再试。";
+      if (e instanceof WrongPassword) return t.passwordWrong;
       return explain(e);
     }
     await this.starting; // one that began before there was a connection
@@ -139,7 +141,7 @@ export default class SimpleSync extends Plugin {
     this.app.secretStorage.setSecret(SECRET, "");
     this.app.saveLocalStorage("antist-simple-sync-connected", null);
     this.app.saveLocalStorage("antist-simple-sync-last", null);
-    this.show("还没连接");
+    this.show(t.notConnected);
     this.tab.update();
   }
 
@@ -162,7 +164,7 @@ export default class SimpleSync extends Plugin {
     const connection = this.connection();
     if (connection === null) {
       if (this.app.loadLocalStorage("antist-simple-sync-connected") === "yes") {
-        this.problem("读不到这台设备上保存的密码，同步停着。请到设置里重新连接，笔记不受影响。", true);
+        this.problem(t.passwordUnreadable, true);
       }
       return;
     }
@@ -251,7 +253,7 @@ export default class SimpleSync extends Plugin {
     if (last === null || !this.connected || Date.now() - last < DAY || Date.now() - warned < DAY) return;
     this.app.saveLocalStorage("antist-simple-sync-warned", Date.now());
     const days = Math.floor((Date.now() - last) / DAY);
-    new Notice(`这台设备已经 ${days} 天没有同步成功了，新写的笔记只在这台设备上。${this.auto ? "请检查网络，或到设置的“Antist Simple Sync”里看原因。" : "自动同步现在是关着的。"}`, 0);
+    new Notice(t.longAgo(days) + (this.auto ? t.longAgoWhy : t.longAgoOff), 0);
   }
 
   private async syncIfAuto(): Promise<void> {
@@ -262,11 +264,11 @@ export default class SimpleSync extends Plugin {
     const { engine } = this;
     if (engine === null) {
       if (this.connected) await this.start();
-      else if (byHand) new Notice("还没连接。请到设置里的“Antist Simple Sync”填写连接码和密码。");
+      else if (byHand) new Notice(t.connectFirst);
       return;
     }
     if (engine.isRunning) return;
-    this.show("同步中…");
+    this.show(t.syncing);
     try {
       const report = await engine.sync();
       if (engine !== this.engine) return;
@@ -298,7 +300,7 @@ export default class SimpleSync extends Plugin {
     const { here, there } = report.held;
     if (here.length + there.length > 0) {
       this.lastProblem = "";
-      this.show(`等你确认：${here.length + there.length} 篇笔记要不要删`);
+      this.show(t.needsAnswer(here.length + there.length));
       const question = JSON.stringify(report.held);
       if (byHand || question !== this.askedAbout) new DeletionModal(this, here, there).open();
       this.askedAbout = question;
@@ -307,17 +309,17 @@ export default class SimpleSync extends Plugin {
     if (report.errors.length > 0) {
       const { path, message } = report.errors[0]!;
       console.error("[antist-simple-sync]", report.errors);
-      this.problem(`有 ${report.errors.length} 个文件没同步成功，其他的都好了。第一个是“${path}”：${reason(message)}`, true);
+      this.problem(t.someFailed(report.errors.length, path, reason(message)), true);
       return;
     }
     this.lastProblem = "";
     if (report.waiting.length > 0) {
-      this.show(`还有 ${report.waiting.length} 篇要等一下，几秒后再同步`);
+      this.show(t.waiting(report.waiting.length));
       if (byHand) new Notice(this.status);
       return;
     }
-    this.show(`已同步 ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`);
-    if (byHand) new Notice("已同步");
+    this.show(t.syncedAt(stamp(Date.now()).slice(-5)));
+    if (byHand) new Notice(t.synced);
   }
 
   /** The same problem is announced once, not every minute. It stays visible in the settings. */
@@ -329,8 +331,8 @@ export default class SimpleSync extends Plugin {
 
   private show(text: string): void {
     this.status = text;
-    this.bar?.setText(text.length > 24 ? "同步遇到问题" : text);
-    this.bar?.setAttribute("aria-label", `${text}（点一下立即同步）`);
+    this.bar?.setText(fitsBar(text) ? text : t.trouble);
+    this.bar?.setAttribute("aria-label", t.clickToSync(text));
     this.onStatus();
   }
 
@@ -359,29 +361,39 @@ export default class SimpleSync extends Plugin {
   }
 }
 
+/** Room for 48 Latin letters; Chinese and Japanese ones are twice as wide. */
+export const fitsBar = (text: string): boolean => text.replace(/[\u1100-\uffff]/g, "  ").length <= 48;
+
+/** 2027-01-01 09:30 in every language. Swedish happens to write it like this. */
+export const stamp = (at: number): string => new Date(at).toLocaleString("sv-SE", { dateStyle: "short", timeStyle: "short" });
+
 /** What the core reports about a single note, in plain words. */
-const REASONS: [RegExp, string][] = [
-  [/upper and lower case/, "有另一篇只差大小写的同名笔记，请给其中一篇改个名字。"],
-  [/second version of this note/, "这篇笔记旁边多了一个临时文件，请打开看看，把需要的内容留下。"],
-  [/half-written/, "这篇只写了一半，还补不完整，多半是这台设备的空间满了。完整的内容还在，腾出空间后会自动补好。"],
-  [/content is missing in the cloud/, "云端缺了它的内容。另一台设备上再改动一下这篇，就会重新传上去。"],
-  [/for a while/, "已经等了十分钟还没同步上。"],
-  [/cannot be opened|damaged/, "云端的这一份打不开，这台设备上的没有动。"],
-  [/larger than/, "文件超过 100 MB，太大了。"],
-  [/edited right now/, "正在编辑，过一会儿再试。"],
+const REASONS: [RegExp, keyof Words["note"]][] = [
+  [/upper and lower case/, "sameLetters"],
+  [/second version of this note/, "leftover"],
+  [/half-written/, "halfWritten"],
+  [/content is missing in the cloud/, "missing"],
+  [/for a while/, "waitedLong"],
+  [/cannot be opened|damaged/, "damaged"],
+  [/larger than/, "tooLarge"],
+  [/edited right now/, "typing"],
 ];
-const reason = (message: string) => REASONS.find(([pattern]) => pattern.test(message))?.[1] ?? message;
+function reason(message: string): string {
+  const known = REASONS.find(([pattern]) => pattern.test(message));
+  return known === undefined ? message : t.note[known[1]];
+}
 
 export function explain(e: unknown): string {
-  if (e instanceof Offline) return "现在连不上网，联网后会自动继续。";
-  if (e instanceof MemoryLost) return "Obsidian 在后台待太久，同步停住了。请把 Obsidian 完全关掉再打开，笔记不受影响。";
-  if (e instanceof KeyChanged) return "云端换过密码，和这台设备对不上，同步停着。笔记没有改动。请在设置里点“退出”，再用新密码连接。";
+  if (e instanceof Offline) return t.offline;
+  if (e instanceof MemoryLost) return t.memoryLost;
+  if (e instanceof KeyChanged) return t.keyChanged;
   if (e instanceof CloudError) {
-    if (e.status === 401) return "连接码不对，或者已经换过了。";
-    if (/SQLITE_FULL|disk is full|allowed storage/i.test(e.message)) return "云端的免费空间用完了，新的修改暂时传不上去。笔记都还在这台设备上。";
-    if (e.status === 429 || /1027|free tier|exceeded/i.test(e.message)) return "今天的免费额度用完了，明天早上 9 点后会自动恢复。笔记都还在这台设备上。";
-    return `云端出了点问题（${e.status}），稍后会自动再试。`;
+    if (e.status === 401) return t.codeWrong;
+    if (/SQLITE_FULL|disk is full|allowed storage/i.test(e.message)) return t.cloudFull;
+    // Cloudflare counts anew at midnight UTC.
+    if (e.status === 429 || /1027|free tier|exceeded/i.test(e.message)) return t.quotaUsed(stamp(Math.ceil(Date.now() / DAY) * DAY));
+    return t.cloudTrouble(e.status);
   }
   console.error("[antist-simple-sync]", e);
-  return `同步出错了：${reason(e instanceof Error ? e.message : String(e))}`;
+  return t.failed(reason(e instanceof Error ? e.message : String(e)));
 }

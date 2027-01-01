@@ -33,6 +33,8 @@ export class Store {
       meta TEXT NOT NULL, blob TEXT, parts INTEGER NOT NULL, deleted INTEGER NOT NULL)`);
     sql.run("CREATE INDEX IF NOT EXISTS entrySeq ON entry (seq)");
     sql.run("CREATE INDEX IF NOT EXISTS entryPath ON entry (pathKey)");
+    // To see at once whether a replaced content is still in use, however many notes there are.
+    sql.run("CREATE INDEX IF NOT EXISTS entryBlob ON entry (blob)");
     sql.run("CREATE TABLE IF NOT EXISTS blob (id TEXT NOT NULL, part INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (id, part))");
     sql.run("CREATE TABLE IF NOT EXISTS staged (blob TEXT PRIMARY KEY, at INTEGER NOT NULL)");
     sql.run(`CREATE TABLE IF NOT EXISTS history (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,

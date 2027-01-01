@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createSetup, openVault, unlock, WrongPassword } from "../src/core/crypto.ts";
-import { Crash, Device, history, Offline, World } from "./world.ts";
+import { Store } from "../server/store.ts";
+import { Crash, Device, history, Offline, sqlite, World } from "./world.ts";
 
 async function pair(skew = 0): Promise<[World, Device, Device]> {
   const w = new World();
@@ -340,5 +341,59 @@ test("wrong password is refused, right password opens, nothing readable reaches 
   for (const s of ["Secret", "secret", "秘密名字", "秘密内容", "我的密码"]) {
     assert.ok(!sent.includes(Buffer.from(s).toString("latin1")), s);
     assert.ok(!sent.includes(Buffer.from(s).toString("base64").slice(0, 7)), s);
+  }
+});
+
+// The free plan counts every row the cloud looks at. A search without an index looks at all notes, so
+// each edit would cost more the more notes there are, until a busy day of writing uses up the quota.
+test("no request makes the cloud look through all notes, versions or contents", async () => {
+  const w = new World();
+  const sql = sqlite();
+  const asked = new Map<string, Parameters<typeof sql.run>[1][]>();
+  const ops = new Set<string>();
+  w.server = new Store({
+    run: (query, ...params) => {
+      asked.set(query, params);
+      return sql.run(query, ...params);
+    },
+    transaction: (work) => sql.transaction(work),
+  }, () => w.time);
+  const handle = w.server.handle.bind(w.server);
+  w.server.handle = (op, message) => {
+    ops.add(op);
+    return handle(op, message);
+  };
+  const [a, b] = [await new Device(w, "pc").start(), await new Device(w, "phone").start()];
+  for (let i = 0; i < 5; i++) a.put(`${i}.md`, `内容${i}\n`);
+  a.put("big.pdf", new Uint8Array(4_000_000).map((_, i) => (i * 7 + (i >> 9)) & 255));
+  await settle(w, a, b);
+  for (const text of ["第一次改", "第二次改", "第三次改"]) {
+    a.put("1.md", `${text}\n`);
+    await settle(w, a, b);
+  }
+  await a.move("2.md", "改名.md");
+  a.del("3.md");
+  await settle(w, a, b);
+  a.put("1.md", "电脑改的\n");
+  b.put("1.md", "手机改的\n");
+  await settle(w, a, b);
+  // The answer to an upload gets lost, so the next sync has to ask what became of it.
+  a.put("4.md", "又改了\n");
+  a.trouble = (where) => {
+    if (where === "reply" && ops.has("commit")) throw new Offline("lost");
+  };
+  ops.delete("commit");
+  await assert.rejects(a.engine.sync(), Offline);
+  a.trouble = () => {};
+  w.time += 100 * 24 * 3600_000; // old versions run out
+  await settle(w, a, b);
+  await a.engine.history();
+
+  assert.deepEqual([...ops].sort(), ["changes", "commit", "get", "hello", "history", "historyList", "outcome", "put", "setup"]);
+  for (const [query, params] of asked) {
+    if (query.startsWith("CREATE")) continue;
+    for (const { detail } of sql.run<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...params)) {
+      assert.doesNotMatch(detail, /^SCAN (entry|history|blob|done)\b/, query);
+    }
   }
 });

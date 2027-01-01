@@ -44,7 +44,7 @@ export async function attach(port) {
   return { send, run, close: () => ws.close(), port };
 }
 
-export async function launch(name, port, root, { hide = true } = {}) {
+export async function launch(name, port, root, { hide = true, language = "zh" } = {}) {
   const home = resolve(root, name);
   const vault = join(home, "vault");
   if (!home.includes("scratchpad") || !home.toLowerCase().includes("temp")) throw new Error("only in the temporary folder");
@@ -63,6 +63,15 @@ export async function launch(name, port, root, { hide = true } = {}) {
     const app = await attach(port);
     if (!app) continue;
     if (await app.run(() => Boolean(window.app?.workspace?.layoutReady)).catch(() => false)) {
+      if (await app.run(() => window.localStorage.getItem("language")) !== language) {
+        await app.run((language) => {
+          window.localStorage.setItem("language", language);
+          setTimeout(() => window.location.reload(), 50);
+        }, language);
+        app.close();
+        await sleep(1000);
+        continue;
+      }
       const path = await app.run(() => window.app.vault.adapter.getBasePath());
       if (resolve(path) !== vault) throw new Error(`wrong vault: ${path}`);
       await app.run((hide) => {

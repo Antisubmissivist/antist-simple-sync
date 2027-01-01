@@ -20,6 +20,7 @@ const STANDIN = `
   export class PluginSettingTab { update() {} } export class Setting {} export class Modal { setTitle() {} open() {} }
   export class TextFileView {} export class MarkdownView extends TextFileView {} export class TFile {} export class TFolder {}
   export const normalizePath = (path) => path;
+  export const getLanguage = () => "zh";
   export const debounce = () => () => { globalThis.soon = (globalThis.soon ?? 0) + 1; };
   export const requestUrl = (request) => globalThis.serve(request);
 `;
@@ -124,8 +125,7 @@ test("opening the memory never answers: after some minutes it starts over", asyn
   await new Promise((go) => setTimeout(go, 20));
   g.indexedDB = good;
   for (let i = 0; i < 9; i++) void p.tick();
-  await new Promise((go) => setTimeout(go, 50));
-  await p.tick();
+  for (let i = 0; i < 400 && !p.status.startsWith("已同步 "); i++) await new Promise((go) => setTimeout(go, 25));
   assert.match(p.status, /^已同步 /);
 });
 

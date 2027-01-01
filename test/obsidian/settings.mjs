@@ -1,10 +1,14 @@
-// The settings page and Obsidian's own settings search in a real, isolated window. Usage: node settings.mjs <temp root> <server url> <token>
+// The settings page and Obsidian's own settings search in a real, isolated window,
+// in one of the languages. Usage: node settings.mjs <temp root> <server url> <token> [zh|en|ja]
 import assert from "node:assert/strict";
+import { wordsFor } from "../../src/plugin/words.ts";
 import { code, launch, quit } from "./app.mjs";
 
-const [root, url, token] = process.argv.slice(2);
+const [root, url, token, language = "zh"] = process.argv.slice(2);
+const t = wordsFor(language);
+const PORT = { zh: 9343, en: 9344, ja: 9345 }[language];
 const PASSWORD = "两台设备同一个密码";
-let app = await launch("settings", 9343, root);
+let app = await launch(`settings-${language}`, PORT, root, { language });
 
 const step = async (name, work) => {
   await work();
@@ -32,100 +36,102 @@ const rows = () => app.run(async () => {
   }));
 });
 /** Fills in the form, in the page or in the window that the QR code opens, and returns what it says afterwards. */
-const fill = (where, values) => app.run(async (where, values) => {
+const fill = (where, values) => app.run(async (where, values, t) => {
   const place = () => (where === "page" ? window.app.setting.activeTab.containerEl : [...document.querySelectorAll(".modal")].at(-1));
   const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
   const type = (el, v) => { el.value = v; el.dispatchEvent(new el.ownerDocument.defaultView.Event("input", { bubbles: true })); };
   const form = place();
   [...form.querySelectorAll("input")].forEach((el, i) => type(el, values[i]));
-  const button = [...form.querySelectorAll("button")].find((b) => b.textContent === "连接");
+  const button = [...form.querySelectorAll("button")].find((b) => b.textContent === t.connect);
   button.click();
   for (let i = 0; i < 100; i++) {
     await wait(100);
     // The first device is asked for its password once more.
     const again = window.activeDocument.querySelectorAll(".modal");
     for (const m of [...again, ...document.querySelectorAll(".modal")]) {
-      const ok = [...m.querySelectorAll("button")].find((b) => b.textContent === "确定");
+      const ok = [...m.querySelectorAll("button")].find((b) => b.textContent === t.ok);
       if (ok) { type(m.querySelector("input"), values.at(-1)); ok.click(); }
     }
-    if (window.app.plugins.plugins["antist-simple-sync"].connected || (button.textContent === "连接" && button.isConnected)) break;
+    if (window.app.plugins.plugins["antist-simple-sync"].connected || (button.textContent === t.connect && button.isConnected)) break;
   }
   await wait(1500);
   return button.isConnected ? button.closest(".setting-item").querySelector(".setting-item-description").textContent : "";
-}, where, values);
+}, where, values, { connect: t.connect, ok: t.ok });
 
-const BEFORE = ["连接码", "密码", "连接这台设备"];
-const AFTER = ["同步", "自动同步", "找回旧内容", "连接手机或其他电脑", "密码"];
+const BEFORE = [t.code, t.password, t.connectDevice];
+const AFTER = [t.sync, t.auto, t.history, t.invite, t.password];
 try {
   await step("before connecting, the search finds the rows by name, description and alias", async () => {
-    await finds("连接码", "连接码");
-    await finds("上锁后才上传", "密码");
-    await finds("QR code", "连接码");
+    await finds(t.code, t.code);
+    await finds(t.passwordNew.slice(4, 16).trim(), t.password);
+    await finds("QR code", t.code);
     await finds("Antist", "Antist Simple Sync");
-    await misses("找回旧内容", "被换掉的句子");
+    await misses(t.history, t.history);
     assert.deepEqual((await rows()).map((r) => r.name), BEFORE);
   });
   await step("a problem is told next to the button, and the form keeps working", async () => {
     await rows();
-    assert.match(await fill("page", ["不是连接码", PASSWORD]), /^连接码不完整/);
+    assert.match(await fill("page", ["不是连接码", PASSWORD]), new RegExp(t.codeIncomplete));
     assert.equal(await fill("page", [code(url, token), PASSWORD]), "");
   });
   await step("after connecting, page and search change by themselves", async () => {
     const names = await app.run(() => [...window.app.setting.activeTab.containerEl.querySelectorAll(".setting-item-name")].map((e) => e.textContent));
     assert.deepEqual(names, AFTER);
-    for (const [text, name] of [["自动同步", "自动同步"], ["历史记录", "找回旧内容"], ["二维码", "连接手机或其他电脑"], ["iPhone", "连接手机或其他电脑"], ["password", "密码"], ["立即同步", "同步"]]) await finds(text, name);
-    await misses("粘贴连接码", "连接这台设备");
+    for (const [text, name] of [[t.auto, t.auto], [t.historyAliases[0], t.history], ["iPhone", t.invite], ["password", t.password], [t.syncNow, t.sync]]) await finds(text, name);
+    await misses(t.connectDevice, t.connectDevice);
   });
   await step("the status on the page follows a sync, and the switch works", async () => {
     await rows();
-    const r = await app.run(async () => {
+    const r = await app.run(async (syncNow) => {
       const p = window.app.plugins.plugins["antist-simple-sync"];
       const el = window.app.setting.activeTab.containerEl;
       const desc = () => el.querySelector(".setting-item-description").textContent;
       const seen = new Set();
       const look = setInterval(() => seen.add(desc()), 5);
-      [...el.querySelectorAll("button")].find((b) => b.textContent === "立即同步").click();
+      [...el.querySelectorAll("button")].find((b) => b.textContent === syncNow).click();
       await new Promise((ok) => setTimeout(ok, 2000));
       clearInterval(look);
+      const [shown, status] = [desc(), p.status]; // before the switch, which starts a sync of its own
       const was = p.auto;
       el.querySelector(".checkbox-container").click();
       const now = p.auto;
       el.querySelector(".checkbox-container").click();
-      return { same: desc() === p.status, status: p.status, was, now, back: p.auto };
-    });
+      return { same: shown === status, status, was, now, back: p.auto };
+    }, t.syncNow);
+    assert.match(r.status, new RegExp(`^${t.syncedAt("\\d\\d:\\d\\d")}$`));
     assert.deepEqual({ ...r, status: "" }, { same: true, status: "", was: true, now: false, back: true }, JSON.stringify(r));
   });
   await step("after a restart the search knows it without the page having been opened", async () => {
     await quit(app);
-    app = await launch("settings", 9343, root);
-    await finds("二维码", "连接手机或其他电脑");
-    await misses("粘贴连接码", "连接这台设备");
+    app = await launch(`settings-${language}`, PORT, root, { language });
+    await finds(t.invite, t.invite);
+    await misses(t.connectDevice, t.connectDevice);
   });
   await step("choosing a result opens the page at that row", async () => {
-    await search("历史记录");
-    const at = await app.run(async () => {
+    await search(t.historyAliases[0]);
+    const at = await app.run(async (name) => {
       const s = window.app.setting;
-      const hit = [...s.searchResultsEl.querySelectorAll("*")].filter((e) => e.childElementCount === 0 && e.textContent.includes("找回旧内容"))[0];
+      const hit = [...s.searchResultsEl.querySelectorAll("*")].filter((e) => e.childElementCount === 0 && e.textContent.includes(name))[0];
       hit.click();
       await new Promise((ok) => setTimeout(ok, 700));
       return s.activeTab.id;
-    });
+    }, t.history);
     assert.equal(at, "antist-simple-sync");
   });
   await step("leaving brings the form back, and the QR code's window connects again", async () => {
     await rows();
-    await app.run(async () => {
-      [...window.app.setting.activeTab.containerEl.querySelectorAll("button")].find((b) => b.textContent === "退出").click();
+    await app.run(async (leave) => {
+      [...window.app.setting.activeTab.containerEl.querySelectorAll("button")].find((b) => b.textContent === leave).click();
       await new Promise((ok) => setTimeout(ok, 800));
-    });
+    }, t.leave);
     assert.deepEqual((await rows()).map((r) => r.name), BEFORE);
-    await misses("二维码", "连接手机或其他电脑");
+    await misses(t.invite, t.invite);
     await app.run(async (link) => {
       window.app.setting.close();
       window.OBS_ACT({ action: "antist-simple-sync", code: link }); // what opening the link from the QR code does
       await new Promise((ok) => setTimeout(ok, 500));
     }, code(url, token));
-    assert.match(await fill("window", ["错的密码错的密码"]), /^密码不对/);
+    assert.match(await fill("window", ["错的密码错的密码"]), new RegExp(t.passwordWrong));
     assert.equal(await fill("window", [PASSWORD]), "");
     assert.deepEqual((await rows()).map((r) => r.name), AFTER);
   });

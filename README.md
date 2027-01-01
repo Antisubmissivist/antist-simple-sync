@@ -1,6 +1,6 @@
 # Antist Simple Sync
 
-Keeps the notes in your vault the same on your computer and your phone, through storage that belongs to you. The interface is in Chinese.
+Keeps the notes in your vault the same on your computer and your phone, through storage that belongs to you. The interface is in English, Japanese or Chinese, whichever Obsidian is set to; in all other languages it is in English.
 
 - **One note stays one note.** If both devices changed different places, both changes are kept. If both rewrote the same sentence, the later one stays and the other goes into the history. No conflict copies, no questions.
 - **Nothing is thrown away silently.** Replaced sentences, deleted notes and versions that were cut down at once can be brought back in the settings, one by one or all that were deleted together.
@@ -37,9 +37,15 @@ You need [Node.js](https://nodejs.org) once, on a computer.
 
 部署一次云端，在第一台设备填连接码、设密码；之后的设备扫二维码、输同一个密码就行。忘了密码，云端的笔记谁也打不开。主题、插件和设置不同步。手机只在 Obsidian 打开时同步。
 
+## 日本語の説明
+
+パソコンとスマートフォンの Obsidian のノートを自動で同じ状態に保ちます。保存先は自分の Cloudflare アカウントです。ノートはデバイス上で暗号化してから送信するため、クラウド側では読めません。両方のデバイスで別の場所を編集した場合はひとつにまとめ、同じ文を編集した場合は後から編集したほうを残し、もう一方は履歴に入れます。競合コピーは作りません。
+
+最初に一度だけクラウド側を用意し、1 台目で接続コードとパスワードを入力します。2 台目からは QR コードを読み取り、同じパスワードを入力するだけです。パスワードを忘れると、クラウドのノートは誰にも開けません。テーマ、プラグイン、設定は同期しません。スマートフォンでは Obsidian を開いている間だけ同期します。
+
 ## For developers
 
-`src/core` holds merging, encryption and the sync itself and does not depend on Obsidian. `src/plugin` is the Obsidian side, `server` a Cloudflare Worker with one SQLite Durable Object.
+`src/core` holds merging, encryption and the sync itself and does not depend on Obsidian. `src/plugin` is the Obsidian side, with every text it shows in `words.ts`, `server` a Cloudflare Worker with one SQLite Durable Object.
 
 ```
 npm run check    # types
