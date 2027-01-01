@@ -32,7 +32,9 @@ export class SettingTab extends PluginSettingTab {
     const { containerEl, plugin } = this;
     const status = new Setting(containerEl).setName("同步").setDesc(plugin.status)
       .addButton((b) => b.setButtonText("立即同步").setCta().onClick(() => void plugin.sync(true)));
-    plugin.onStatus = () => status.setDesc(plugin.status);
+    plugin.onStatus = () => {
+      status.setDesc(plugin.status);
+    };
     new Setting(containerEl).setName("自动同步").setDesc("改完几秒后、打开时，以及每分钟各看一次。")
       .addToggle((t) => t.setValue(plugin.auto).onChange((v) => (plugin.auto = v)));
     new Setting(containerEl).setName("找回旧内容").setDesc("被换掉的句子、删掉的笔记，都在这里。")

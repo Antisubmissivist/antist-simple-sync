@@ -3,6 +3,7 @@
 import {
   type Bytes, type CommitResult, HISTORY_PAGE, MESSAGE_SIZE, type Message, type Op, type Requests, type WireCommit,
   type WireEntry, type WireHistoryRow, type WireKeep, revOf,
+  type Setup,
 } from "../src/core/wire.ts";
 
 type Value = string | number | null | Uint8Array;
@@ -58,13 +59,13 @@ export class Store {
     hello: ({ marks }) => {
       const setup = this.get("setup");
       const known = marks.every((id) => this.sql.run("SELECT 1 FROM done WHERE id = ? AND seq IS NOT NULL", id).length > 0);
-      return { setup: setup === null ? null : JSON.parse(setup), seq: this.seq(), vaultId: this.get("vaultId")!, known, notes: Number(this.get("notes") ?? 0) };
+      return { setup: setup === null ? null : (JSON.parse(setup) as Setup), seq: this.seq(), vaultId: this.get("vaultId")!, known, notes: Number(this.get("notes") ?? 0) };
     },
 
     // The first device wins. A second one gets the existing setup back and must unlock that.
     setup: ({ setup }) => {
       this.sql.run("INSERT OR IGNORE INTO kv VALUES ('setup', ?)", JSON.stringify(setup));
-      return { setup: JSON.parse(this.get("setup")!) };
+      return { setup: JSON.parse(this.get("setup")!) as Setup };
     },
 
     changes: ({ since }) => {
@@ -149,7 +150,7 @@ export class Store {
 
   private outcome(id: string): CommitResult[] | null {
     const row = this.sql.run<{ results: string }>("SELECT results FROM done WHERE id = ?", id)[0];
-    return row === undefined ? null : JSON.parse(row.results);
+    return row === undefined ? null : (JSON.parse(row.results) as CommitResult[]);
   }
 
   /**
