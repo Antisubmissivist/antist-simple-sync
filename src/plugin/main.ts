@@ -7,7 +7,7 @@ import { MESSAGE_SIZE, type Setup } from "../core/wire.ts";
 import { isNote, Notes } from "./notes.ts";
 import { ConnectModal, DeletionModal, SettingTab } from "./ui.ts";
 
-const SECRET = "simple-sync";
+const SECRET = "antist-simple-sync";
 const EVERY = 60_000;
 const DAY = 24 * 3600_000;
 /** So many times a note that has to wait is tried again after a few seconds, then once a minute. */
@@ -45,8 +45,8 @@ export default class SimpleSync extends Plugin {
     this.notes = new Notes(this.app);
     this.addSettingTab(new SettingTab(this));
     this.addCommand({ id: "sync", name: "立即同步", callback: () => void this.sync(true) });
-    // From the QR code that a connected device shows: obsidian://simple-sync?code=...
-    this.registerObsidianProtocolHandler("simple-sync", ({ code }) => {
+    // From the QR code that a connected device shows: obsidian://antist-simple-sync?code=...
+    this.registerObsidianProtocolHandler("antist-simple-sync", ({ code }) => {
       if (this.connected) new Notice("这台设备已经连接好了。");
       else new ConnectModal(this, code ?? "").open();
     });
@@ -75,10 +75,10 @@ export default class SimpleSync extends Plugin {
   }
 
   get auto(): boolean {
-    return this.app.loadLocalStorage("simple-sync-auto") !== "off";
+    return this.app.loadLocalStorage("antist-simple-sync-auto") !== "off";
   }
   set auto(on: boolean) {
-    this.app.saveLocalStorage("simple-sync-auto", on ? null : "off");
+    this.app.saveLocalStorage("antist-simple-sync-auto", on ? null : "off");
     if (on) void this.sync();
   }
 
@@ -120,13 +120,13 @@ export default class SimpleSync extends Plugin {
       const here = this.app.vault.getFiles().length;
       if (header.notes > 0 && here > 0 && !(await ask.join(header.notes, here))) return "没有连接，什么都没动。";
       this.app.secretStorage.setSecret(SECRET, JSON.stringify({ url, token, dataKey: toBase64(dataKey), setup } satisfies Connection));
-      this.app.saveLocalStorage("simple-sync-connected", "yes");
+      this.app.saveLocalStorage("antist-simple-sync-connected", "yes");
     } catch (e) {
       if (e instanceof WrongPassword) return "密码不对。笔记没有任何改动，请换个密码再试。";
       return explain(e);
     }
     await this.starting; // one that began before there was a connection
-    this.app.saveLocalStorage("simple-sync-last", Date.now()); // from here on, silence would be noticed
+    this.app.saveLocalStorage("antist-simple-sync-last", Date.now()); // from here on, silence would be noticed
     await this.start();
     return null;
   }
@@ -134,8 +134,8 @@ export default class SimpleSync extends Plugin {
   async disconnect(): Promise<void> {
     this.onunload();
     this.app.secretStorage.setSecret(SECRET, "");
-    this.app.saveLocalStorage("simple-sync-connected", null);
-    this.app.saveLocalStorage("simple-sync-last", null);
+    this.app.saveLocalStorage("antist-simple-sync-connected", null);
+    this.app.saveLocalStorage("antist-simple-sync-last", null);
     this.show("还没连接");
   }
 
@@ -157,18 +157,18 @@ export default class SimpleSync extends Plugin {
     if (this.engine !== null) return;
     const connection = this.connection();
     if (connection === null) {
-      if (this.app.loadLocalStorage("simple-sync-connected") === "yes") {
+      if (this.app.loadLocalStorage("antist-simple-sync-connected") === "yes") {
         this.problem("读不到这台设备上保存的密码，同步停着。请到设置里重新连接，笔记不受影响。", true);
       }
       return;
     }
     // The name is kept per device, never inside the notes folder, which another tool may copy.
-    let device = this.app.loadLocalStorage("simple-sync-device") as string | null;
-    if (device === null) this.app.saveLocalStorage("simple-sync-device", (device = newId()));
+    let device = this.app.loadLocalStorage("antist-simple-sync-device") as string | null;
+    if (device === null) this.app.saveLocalStorage("antist-simple-sync-device", (device = newId()));
     const vault = await openVault(fromBase64(connection.dataKey));
     let state: State & { close(): void };
     try {
-      state = await openState(`simple-sync-${device}`);
+      state = await openState(`antist-simple-sync-${device}`);
     } catch (e) {
       // The timer and every return to the app try again.
       if (e instanceof MemoryLost && (await this.reloadOnce())) return;
@@ -180,7 +180,7 @@ export default class SimpleSync extends Plugin {
     const engine = new Engine(this.notes, new Cloud(this.transport(connection)), state, vault, connection.setup);
     this.engine = engine;
     // If this fails, for example because a file is locked, every sync tries it again first.
-    await engine.recover().catch((e) => console.error("[simple-sync]", e));
+    await engine.recover().catch((e) => console.error("[antist-simple-sync]", e));
     if (engine === this.engine) await this.syncIfAuto();
   }
 
@@ -233,7 +233,7 @@ export default class SimpleSync extends Plugin {
       // Something never answered. The old engine cannot do harm any more: its memory is closed, and
       // it writes nothing without noting it there first.
       this.stuckFor = 0;
-      console.warn("[simple-sync] no progress for minutes, starting over");
+      console.warn("[antist-simple-sync] no progress for minutes, starting over");
       this.onunload();
     }
     if (this.engine === null) await this.start();
@@ -242,12 +242,12 @@ export default class SimpleSync extends Plugin {
 
   /** A device that has not synced for days must say so, even if every single attempt was just offline. */
   private warnIfLongAgo(): void {
-    const last = this.app.loadLocalStorage("simple-sync-last") as number | null;
-    const warned = (this.app.loadLocalStorage("simple-sync-warned") as number | null) ?? 0;
+    const last = this.app.loadLocalStorage("antist-simple-sync-last") as number | null;
+    const warned = (this.app.loadLocalStorage("antist-simple-sync-warned") as number | null) ?? 0;
     if (last === null || !this.connected || Date.now() - last < DAY || Date.now() - warned < DAY) return;
-    this.app.saveLocalStorage("simple-sync-warned", Date.now());
+    this.app.saveLocalStorage("antist-simple-sync-warned", Date.now());
     const days = Math.floor((Date.now() - last) / DAY);
-    new Notice(`这台设备已经 ${days} 天没有同步成功了，新写的笔记只在这台设备上。${this.auto ? "请检查网络，或到设置的“Simple Sync”里看原因。" : "自动同步现在是关着的。"}`, 0);
+    new Notice(`这台设备已经 ${days} 天没有同步成功了，新写的笔记只在这台设备上。${this.auto ? "请检查网络，或到设置的“Antist Simple Sync”里看原因。" : "自动同步现在是关着的。"}`, 0);
   }
 
   private async syncIfAuto(): Promise<void> {
@@ -258,7 +258,7 @@ export default class SimpleSync extends Plugin {
     const { engine } = this;
     if (engine === null) {
       if (this.connected) await this.start();
-      else if (byHand) new Notice("还没连接。请到设置里的“Simple Sync”填写连接码和密码。");
+      else if (byHand) new Notice("还没连接。请到设置里的“Antist Simple Sync”填写连接码和密码。");
       return;
     }
     if (engine.isRunning) return;
@@ -266,7 +266,7 @@ export default class SimpleSync extends Plugin {
     try {
       const report = await engine.sync();
       if (engine !== this.engine) return;
-      this.app.saveLocalStorage("simple-sync-last", Date.now()); // single files may have had a problem
+      this.app.saveLocalStorage("antist-simple-sync-last", Date.now()); // single files may have had a problem
       this.done(report, byHand);
     } catch (e) {
       if (engine !== this.engine) return;
@@ -280,10 +280,10 @@ export default class SimpleSync extends Plugin {
    * is loaded anew. Obsidian has a command for that; it is used at most once in ten minutes.
    */
   private async reloadOnce(): Promise<boolean> {
-    const last = Number(this.app.loadLocalStorage("simple-sync-reloaded") ?? 0);
+    const last = Number(this.app.loadLocalStorage("antist-simple-sync-reloaded") ?? 0);
     const { commands } = this.app as unknown as { commands?: { executeCommandById(id: string): boolean } };
     if (!Platform.isMobile || commands === undefined || Date.now() - last < 10 * 60_000 || this.notes.isTyping) return false;
-    this.app.saveLocalStorage("simple-sync-reloaded", Date.now());
+    this.app.saveLocalStorage("antist-simple-sync-reloaded", Date.now());
     await this.notes.saveAll();
     return commands.executeCommandById("app:reload");
   }
@@ -302,7 +302,7 @@ export default class SimpleSync extends Plugin {
     }
     if (report.errors.length > 0) {
       const { path, message } = report.errors[0]!;
-      console.error("[simple-sync]", report.errors);
+      console.error("[antist-simple-sync]", report.errors);
       this.problem(`有 ${report.errors.length} 个文件没同步成功，其他的都好了。第一个是“${path}”：${reason(message)}`, true);
       return;
     }
@@ -378,6 +378,6 @@ export function explain(e: unknown): string {
     if (e.status === 429 || /1027|free tier|exceeded/i.test(e.message)) return "今天的免费额度用完了，明天早上 9 点后会自动恢复。笔记都还在这台设备上。";
     return `云端出了点问题（${e.status}），稍后会自动再试。`;
   }
-  console.error("[simple-sync]", e);
+  console.error("[antist-simple-sync]", e);
   return `同步出错了：${reason(e instanceof Error ? e.message : String(e))}`;
 }

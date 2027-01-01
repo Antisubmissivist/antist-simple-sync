@@ -1,7 +1,7 @@
 {
-  "id": "simple-sync",
-  "name": "Simple Sync",
-  "version": "1.0.2",
+  "id": "antist-simple-sync",
+  "name": "Antist Simple Sync",
+  "version": "1.0.3",
   "minAppVersion": "1.11.4",
   "description": "Keep notes on your computer and phone the same through your own Cloudflare account. Encrypted on your device, with automatic merging and no conflict copies.",
   "author": "Antist",

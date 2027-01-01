@@ -48,7 +48,7 @@ export async function launch(name, port, root, { hide = true } = {}) {
   const home = resolve(root, name);
   const vault = join(home, "vault");
   if (!home.includes("scratchpad") || !home.toLowerCase().includes("temp")) throw new Error("only in the temporary folder");
-  const plugin = join(vault, ".obsidian/plugins/simple-sync");
+  const plugin = join(vault, ".obsidian/plugins/antist-simple-sync");
   mkdirSync(plugin, { recursive: true });
   cpSync("dist", plugin, { recursive: true });
   mkdirSync(join(home, "data"), { recursive: true });
@@ -74,7 +74,7 @@ export async function launch(name, port, root, { hide = true } = {}) {
         const p = window.app.plugins;
         if (!p.isEnabled()) await p.setEnable(true);
         await p.loadManifests();
-        if (!p.plugins["simple-sync"]) await p.enablePluginAndSave("simple-sync");
+        if (!p.plugins["antist-simple-sync"]) await p.enablePluginAndSave("antist-simple-sync");
         document.querySelectorAll(".modal-close-button").forEach((b) => b.click());
       });
       app.child = child;
@@ -104,11 +104,11 @@ export async function quit(app) {
 
 export const code = (url, token) => Buffer.from(JSON.stringify({ url, token })).toString("base64");
 export const connect = (app, link, password) => app.run(
-  (link, password) => window.app.plugins.plugins["simple-sync"].connect(link, password, { sameAgain: async () => true, join: async () => true }), link, password);
+  (link, password) => window.app.plugins.plugins["antist-simple-sync"].connect(link, password, { sameAgain: async () => true, join: async () => true }), link, password);
 /** Syncs and returns the report, or the error text. Long ones are watched, not waited for in one go. */
 export async function sync(app) {
   await app.run(() => {
-    const p = window.app.plugins.plugins["simple-sync"];
+    const p = window.app.plugins.plugins["antist-simple-sync"];
     window.lastSync = undefined;
     const finish = (r) => { window.lastSync = r; };
     window.syncing = p.engine.sync().then(finish, (e) => finish({ error: `${e.constructor.name}: ${e.message}` }));

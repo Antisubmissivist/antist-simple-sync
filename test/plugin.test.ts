@@ -46,7 +46,7 @@ async function plugin() {
     return { status: 200, arrayBuffer: pack(header, blobs).buffer, headers: { "X-Now": String(Date.now()) } };
   };
   const device = new Device(w, "phone");
-  const stored = new Map<string, unknown>([["simple-sync-connected", "yes"], ["simple-sync-last", Date.now()]]);
+  const stored = new Map<string, unknown>([["antist-simple-sync-connected", "yes"], ["antist-simple-sync-last", Date.now()]]);
   const p = new SimpleSync({
     vault: { on: () => 0 }, workspace: { on: () => 0, onLayoutReady: () => {}, containerEl: { ownerDocument: {} } },
     secretStorage: { getSecret: () => JSON.stringify({ url: "http://x", token: "t", dataKey: toBase64(dataKey), setup }) },
@@ -60,10 +60,10 @@ async function plugin() {
 test("starts, syncs and says when", async () => {
   const { p, device, stored } = await plugin();
   device.put("n.md", "一");
-  stored.set("simple-sync-last", 5);
+  stored.set("antist-simple-sync-last", 5);
   await p.start();
   assert.match(p.status, /^已同步 /);
-  assert.ok((stored.get("simple-sync-last") as number) > 5);
+  assert.ok((stored.get("antist-simple-sync-last") as number) > 5);
 });
 
 test("several starts at the same moment make one engine", async () => {
@@ -81,7 +81,7 @@ test("offline for days: said once a day, and not when all is well", async () => 
   await p.start();
   for (let i = 0; i < 30; i++) await p.tick();
   assert.deepEqual(notices, []);
-  stored.set("simple-sync-last", Date.now() - 3 * DAY);
+  stored.set("antist-simple-sync-last", Date.now() - 3 * DAY);
   for (let i = 0; i < 30; i++) await p.tick();
   assert.equal(notices.length, 1);
   assert.match(notices[0]!, /3 天没有同步成功/);
@@ -155,7 +155,7 @@ test("one file with a problem does not count as days of silence", async () => {
   const { p, stored } = await plugin();
   await p.start();
   p.engine.sync = async () => ({ sent: 0, received: 0, merged: 0, errors: [{ path: "video.mp4", message: "larger than 100 MB" }], held: { here: [], there: [] }, waiting: [] });
-  stored.set("simple-sync-last", Date.now() - 3 * DAY);
+  stored.set("antist-simple-sync-last", Date.now() - 3 * DAY);
   await p.sync();
   notices.length = 0;
   await p.tick();

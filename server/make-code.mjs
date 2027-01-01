@@ -1,10 +1,10 @@
 // Makes the access token for your own server and the connection code for your devices.
-// Usage: node server/make-code.mjs https://simple-sync.<your name>.workers.dev
+// Usage: node server/make-code.mjs https://antist-simple-sync.<your name>.workers.dev
 import { randomBytes } from "node:crypto";
 
 const url = process.argv[2]?.replace(/\/+$/, "");
 if (!url?.startsWith("https://")) {
-  console.error("Usage: node server/make-code.mjs https://simple-sync.<your name>.workers.dev");
+  console.error("Usage: node server/make-code.mjs https://antist-simple-sync.<your name>.workers.dev");
   process.exit(1);
 }
 const token = randomBytes(32).toString("base64url");

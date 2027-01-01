@@ -92,7 +92,7 @@ class InviteModal extends Modal {
     this.setTitle("连接手机或其他电脑");
     this.contentEl.createEl("p", { text: "那台设备先装好这个插件，再用它的相机扫这个码，点弹出的提示，填上同一个密码。" });
     const qr = qrcode(0, "M");
-    qr.addData(`obsidian://simple-sync?code=${encodeURIComponent(plugin.code)}`);
+    qr.addData(`obsidian://antist-simple-sync?code=${encodeURIComponent(plugin.code)}`);
     qr.make();
     const size = qr.getModuleCount();
     const box = this.contentEl.createEl("canvas", { attr: { style: "display: block; margin: 0 auto; width: 260px; max-width: 100%; image-rendering: pixelated;" } });

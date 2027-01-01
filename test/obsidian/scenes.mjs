@@ -18,7 +18,7 @@ const same = async () => {
   return a;
 };
 const history = (d) => d.run(async () => {
-  const { engine } = window.app.plugins.plugins["simple-sync"];
+  const { engine } = window.app.plugins.plugins["antist-simple-sync"];
   return Promise.all((await engine.history()).items.map(async (o) => ({ path: o.path, reason: o.reason, text: new TextDecoder().decode(await engine.oldContent(o)) })));
 });
 const step = async (name, work) => {
@@ -26,7 +26,7 @@ const step = async (name, work) => {
   console.log(`OK  ${name} (${Math.round(performance.now() / 1000)}s)`);
 };
 // Automatic syncs would make the order of events random.
-for (const d of [pc, phone]) await d.run(() => { window.app.saveLocalStorage("simple-sync-auto", "off"); });
+for (const d of [pc, phone]) await d.run(() => { window.app.saveLocalStorage("antist-simple-sync-auto", "off"); });
 
 try {
   await step("first device chooses the password", async () => assert.equal(await connect(pc, link, PASSWORD), null));
@@ -56,7 +56,7 @@ try {
     const old = (await history(phone)).find((h) => h.path === "日记.md");
     assert.match(old.text, /中午吃鱼。/);
     await phone.run(async () => {
-      const { engine } = window.app.plugins.plugins["simple-sync"];
+      const { engine } = window.app.plugins.plugins["antist-simple-sync"];
       await engine.restore((await engine.history()).items.find((h) => h.path === "日记.md"));
     });
     await both();
@@ -117,7 +117,7 @@ try {
       await vault.create("被链接.md", "内容\n");
       await vault.create("链接它.md", "看 [[被链接]]\n");
       for (let i = 0; i < 50 && !metadataCache.resolvedLinks["链接它.md"]?.["被链接.md"]; i++) await new Promise((ok) => setTimeout(ok, 100));
-      const { notes } = window.app.plugins.plugins["simple-sync"];
+      const { notes } = window.app.plugins.plugins["antist-simple-sync"];
       const open = new Set(document.querySelectorAll(".modal-container")); // the test vault asks whether it is trusted
       const done = await Promise.race([notes.rename("被链接.md", "被链接？.md", true).then(() => "renamed"), new Promise((ok) => setTimeout(ok, 5000, "still waiting"))]);
       const asked = [...document.querySelectorAll(".modal-container")].filter((m) => !open.has(m)).map((m) => m.innerText.slice(0, 80));
@@ -138,7 +138,7 @@ try {
     mark("sent");
     // The phone loses its connection after a few answers and is closed right in the middle.
     const r = await phone.run(async () => {
-      const { engine } = window.app.plugins.plugins["simple-sync"];
+      const { engine } = window.app.plugins.plugins["antist-simple-sync"];
       const real = engine.cloud.transport;
       let left = 4;
       engine.cloud.transport = (...a) => (left-- > 0 ? real(...a) : Promise.reject(new Error("no network")));
