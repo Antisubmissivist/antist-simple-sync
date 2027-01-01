@@ -47,6 +47,7 @@ await build({
   format: "cjs",
   target: "es2021",
   external: ["obsidian"],
+  loader: { ".md": "text" },
   define: { PROGRAM: JSON.stringify(program) },
   banner: { js: banner },
   outfile: "main.js",

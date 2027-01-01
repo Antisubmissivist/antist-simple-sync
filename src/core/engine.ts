@@ -48,6 +48,8 @@ export interface Report {
   held: { here: Held[]; there: Held[] };
   /** Notes left for the next sync, which should follow soon: typed in right now, or just changed. */
   waiting: string[];
+  /** Other devices wrote all the time, so that something is left for the next sync. */
+  unfinished: boolean;
 }
 export interface Held { id: string; path: string }
 
@@ -224,7 +226,7 @@ export class Engine {
   // -------------------------------------------------------------- one sync
 
   private async run(): Promise<Report> {
-    this.report = { sent: 0, received: 0, merged: 0, errors: [], held: { here: [], there: [] }, waiting: [] };
+    this.report = { sent: 0, received: 0, merged: 0, errors: [], held: { here: [], there: [] }, waiting: [], unfinished: false };
     this.stopped = false;
     let retried = false;
     this.refusals = 0;
@@ -247,6 +249,7 @@ export class Engine {
       if (!this.again) retried = true;
     }
     this.report.waiting = [...this.waiting];
+    this.report.unfinished = this.again;
     const before = JSON.stringify(this.waitingSince);
     this.waitingSince = Object.fromEntries(this.report.waiting.map((path) => [path, this.waitingSince[path] ?? this.clock()]));
     if (JSON.stringify(this.waitingSince) !== before) await this.state.save({ values: { waitingSince: this.waitingSince } });

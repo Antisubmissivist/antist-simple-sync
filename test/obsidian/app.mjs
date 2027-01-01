@@ -1,6 +1,6 @@
 // Starts isolated Obsidian windows on throw-away folders and drives them. Never touches the real one.
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const EXE = "C:/Program Files/Obsidian/Obsidian.exe";
@@ -114,6 +114,8 @@ export async function quit(app) {
   await sleep(1000);
 }
 
+/** The title of one of the longer texts in `docs`, which is also the name of its row in the settings. */
+export const title = (name, language) => readFileSync(new URL(`../../docs/${name}.${language}.md`, import.meta.url), "utf8").split(/\r?\n/)[0].slice(2);
 export const code = (url, token) => Buffer.from(JSON.stringify({ url, token })).toString("base64");
 export const connect = (app, link, password) => app.run(
   (link, password) => window.app.plugins.plugins["antist-simple-sync"].connect(link, password, { sameAgain: async () => true, join: async () => true }), link, password);

@@ -1,5 +1,6 @@
 // The Obsidian side with a stand-in for Obsidian: starting, retrying, noticing silence.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { IDBFactory } from "fake-indexeddb";
@@ -9,18 +10,18 @@ import { pack, unpack } from "../src/core/wire.ts";
 import { Device, World } from "./world.ts";
 
 const STANDIN = `
-  export const notices = [];
-  export class Notice { constructor(text) { notices.push(text); } hide() {} }
+  export const notices = [], lasting = [];
+  export class Notice { constructor(text, ms) { notices.push(text); if (ms === 0) lasting.push(text); } hide() {} }
   export const setIcon = (el, name) => { el.icon = name; el.seen.push(name); };
   export const addIcon = (name, lines) => { globalThis.pictures[name] = lines; };
   export const getIcon = (name) => ({ innerHTML: "<" + name + ">" });
   export const Platform = { isDesktop: false, isMobile: true };
   export class Plugin {
-    manifest = { id: "antist-simple-sync" }; constructor(app) { this.app = app; this.every = []; }
+    manifest = { id: "antist-simple-sync" }; constructor(app) { this.app = app; }
     addSettingTab() {} addCommand() {} addRibbonIcon(icon, title, press) { return globalThis.ribbon = globalThis.piece(icon, press); } registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler() {}
     registerInterval(id) { clearInterval(id); } register(undo) { (this.undo ??= []).push(undo); }
   }
-  export class PluginSettingTab { update() {} } export class Setting { constructor() { return globalThis.part; } } export class Modal { containerEl = { isConnected: false }; contentEl = new Proxy({}, { get: () => () => globalThis.part }); setTitle() {} open() { globalThis.opened = (globalThis.opened ?? 0) + 1; this.containerEl.isConnected = true; } close() { this.containerEl.isConnected = false; } }
+  export class Component {} export class MarkdownRenderer {} export class PluginSettingTab { update() {} } export class Setting { constructor() { return globalThis.part; } } export class Modal { containerEl = { isConnected: false }; contentEl = new Proxy({}, { get: () => () => globalThis.part }); setTitle() {} open() { globalThis.opened = (globalThis.opened ?? 0) + 1; this.containerEl.isConnected = true; } close() { this.containerEl.isConnected = false; } }
   export class ItemView { buttons = []; addAction(icon, title, press) { const el = globalThis.piece(icon, press); this.buttons.push(el); el.remove = () => this.buttons.splice(this.buttons.indexOf(el), 1); return el; } }
   export class TextFileView extends ItemView {} export class MarkdownView extends TextFileView {} export class TFile {} export class TFolder {}
   export const normalizePath = (path) => path;
@@ -29,7 +30,11 @@ const STANDIN = `
   export const requestUrl = (request) => globalThis.serve(request);
 `;
 const url = `data:text/javascript,${encodeURIComponent(STANDIN)}`;
-registerHooks({ resolve: (name, context, next) => (name === "obsidian" ? { url, shortCircuit: true } : next(name, context)) });
+registerHooks({
+  resolve: (name, context, next) => (name === "obsidian" ? { url, shortCircuit: true } : next(name, context)),
+  // What the build does with the longer texts.
+  load: (at, context, next) => (at.endsWith(".md") ? { format: "module", source: `export default ${JSON.stringify(readFileSync(new URL(at), "utf8"))}`, shortCircuit: true } : next(at, context)),
+});
 const g = globalThis as any;
 g.window = globalThis;
 g.document = {};
@@ -44,8 +49,11 @@ g.piece = (icon: string, press: () => void) => ({
   querySelector() { return { animate: () => this.turns++ }; },
 });
 g.matchMedia = () => ({ matches: false });
+g.activeDocument = { hasFocus: () => true };
 const { default: SimpleSync, explain } = (await import("../src/plugin/main.ts")) as any;
-const { notices, ItemView } = (await import(url)) as { notices: string[]; ItemView: new () => { buttons: any[] } };
+const { wordsFor } = await import("../src/plugin/words.ts");
+const { limitOf, nextDay } = await import("../src/plugin/limits.ts");
+const { notices, lasting, ItemView } = (await import(url)) as { notices: string[]; lasting: string[]; ItemView: new () => { buttons: any[] } };
 
 const DAY = 24 * 3600_000;
 const { setup, dataKey } = await createSetup("一样的密码123");
@@ -58,7 +66,7 @@ async function plugin() {
   w.server.handle("setup", { header: { setup }, blobs: [] });
   g.indexedDB = new IDBFactory();
   g.soon = 0;
-  notices.length = 0;
+  notices.length = lasting.length = 0;
   g.serve = async (o: { url: string; body: ArrayBuffer }) => {
     const { header, blobs } = w.server.handle(o.url.split("/").pop()!, unpack(new Uint8Array(o.body)));
     return { status: 200, arrayBuffer: pack(header, blobs).buffer, headers: { "X-Now": String(Date.now()) } };
@@ -307,6 +315,7 @@ test("on a phone a press turns the arrows once around, and many presses turn the
   b.press();
   await pause(120);
   g.matchMedia = () => ({ matches: false });
+g.activeDocument = { hasFocus: () => true };
   assert.deepEqual(b.seen.filter((name: string) => name !== `${PIC}ok`), [], "still for people who want no motion");
 });
 
@@ -501,4 +510,376 @@ test("reminds once, shortly before it is too late", async () => {
   set({ ...secret(), claim: { url: PAGE, by: Date.now() + 15 * 60_000 } });
   for (let i = 0; i < 3; i++) await p.tick();
   assert.equal(g.opened, 1);
+});
+
+// -------------------------------------------------------------- the pause between syncs, and the free quota
+
+const MINUTE = 60_000;
+/** Lets time pass for the plugin. Back to the real time after the test. */
+async function atTime(work: (pass: (ms: number) => void) => Promise<void>): Promise<void> {
+  const real = Date.now;
+  // At noon, so that a few hours more are still the same day.
+  let now = nextDay(real()) + DAY / 2;
+  Date.now = () => now;
+  try {
+    await work((ms) => (now += ms));
+  } finally {
+    Date.now = real;
+  }
+}
+/** Counts the syncs, which are one question each as long as there is nothing to do. */
+function counting(): { n: number } {
+  const count = { n: 0 };
+  const { serve } = g;
+  g.serve = (o: unknown) => { count.n++; return serve(o); };
+  return count;
+}
+/** The cloud refuses with these words. */
+const refuse = (status: number, text: string) => async () => ({ status, arrayBuffer: new TextEncoder().encode(text).buffer, headers: {} });
+const WRITTEN = "Exceeded allowed rows written in Durable Objects free tier.";
+
+test("once a minute by default, and every so many minutes if the person says so", () => atTime(async (pass) => {
+  for (const [every, expected] of [[null, 120], [1, 120], [5, 24], [30, 4], [60, 2], [1440, 0]] as const) {
+    const { p } = await plugin();
+    if (every !== null) assert.ok(p.setEvery(String(every)));
+    await p.start();
+    const count = counting();
+    for (let i = 0; i < 120; i++) {
+      pass(MINUTE);
+      await p.tick();
+    }
+    assert.equal(count.n, expected, `every ${every}`);
+    p.onunload();
+  }
+}));
+
+test("with timers that come a little early or late, no turn is lost", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  p.setEvery("10");
+  await p.start();
+  const count = counting();
+  for (let i = 0; i < 100; i++) {
+    pass(MINUTE + (i % 2 ? 900 : -900));
+    await p.tick();
+  }
+  assert.equal(count.n, 10);
+}));
+
+test("only whole minutes from 1 to 1440 are taken, anything else changes nothing", async () => {
+  const { p, stored } = await plugin();
+  assert.equal(p.every, 1);
+  for (const good of ["15", " 15 ", "15", "0015"]) {
+    p.setEvery("7");
+    assert.equal(p.setEvery(good), true, good);
+    assert.equal(p.every, 15, good);
+  }
+  for (const bad of ["", " ", "0", "00", "-5", "0.5", "1.5", "1e3", "abc", "5分", "1441", "99999", "NaN", "Infinity", "٣"]) {
+    assert.equal(p.setEvery(bad), false, bad);
+    assert.equal(p.every, 15, bad);
+  }
+  for (const broken of [0, -1, 0.5, NaN, Infinity, 1441, "5", "", {}, null, undefined, true]) {
+    stored.set("antist-simple-sync-every", broken);
+    assert.equal(p.every, 1, String(broken));
+  }
+});
+
+test("with a longer pause, edits wait for it, and everything else still syncs at once", () => atTime(async (pass) => {
+  const { p, device } = await plugin();
+  await p.start();
+  g.soon = 0;
+  p.edited();
+  assert.equal(g.soon, 1, "by default a few seconds after an edit");
+  p.setEvery("30");
+  p.edited();
+  assert.equal(g.soon, 1);
+  device.put("n.md", "一");
+  const count = counting();
+  pass(MINUTE);
+  await p.tick();
+  assert.equal(count.n, 0);
+  await p.syncIfAuto(); // what coming back, leaving and being online again call
+  assert.ok(count.n > 0);
+  const before = count.n;
+  p.press();
+  await new Promise((go) => setTimeout(go, 50));
+  assert.ok(count.n > before);
+}));
+
+test("switched off, no pause makes it sync", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  await p.start();
+  p.auto = false;
+  const count = counting();
+  for (let i = 0; i < 50; i++) { pass(MINUTE); await p.tick(); }
+  assert.equal(count.n, 0);
+}));
+
+test("offline with a long pause: tried every minute, and there again at once", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  p.setEvery("600");
+  await p.start();
+  const { serve } = g;
+  let tried = 0;
+  g.serve = async () => { tried++; throw new Error("net::ERR_INTERNET_DISCONNECTED"); };
+  await p.sync();
+  for (let i = 0; i < 5; i++) { pass(MINUTE); await p.tick(); }
+  assert.equal(tried, 6);
+  g.serve = serve;
+  pass(MINUTE);
+  await p.tick();
+  assert.match(p.status, /^已同步 /);
+}));
+
+test("a note that has to wait is tried again soon, but does not do away with the pause", () => atTime(async (pass) => {
+  for (const rest of [{ waiting: ["n.md"], unfinished: false }, { waiting: [], unfinished: true }]) {
+    const { p } = await plugin();
+    p.setEvery("60");
+    await p.start();
+    let syncs = 0;
+    p.engine.sync = async () => { syncs++; return { sent: 0, received: 0, merged: 0, errors: [], held: { here: [], there: [] }, ...rest }; };
+    g.soon = 0;
+    await p.sync();
+    for (let i = 0; i < 180; i++) { pass(MINUTE); await p.tick(); }
+    assert.equal(g.soon, 3);
+    assert.ok(syncs >= 12 && syncs <= 15, `${syncs} syncs in three hours`);
+  }
+}));
+
+test("a pause of a day is not called days of silence", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  p.setEvery("1440");
+  await p.start();
+  notices.length = 0;
+  for (let i = 0; i < 2 * 1440; i++) { pass(MINUTE); await p.tick(); }
+  assert.deepEqual(notices, []);
+}));
+
+test("what Cloudflare says is understood, and nothing else is taken for the quota", () => {
+  const kind = (status: number, message: string) => limitOf(new CloudError(status, message));
+  for (const text of [WRITTEN, "Exceeded allowed rows read in Durable Objects free tier.", "Exceeded allowed rows read or written in Durable Objects free tier", "Exceeded allowed duration in Durable Objects free tier."]) assert.equal(kind(503, text), "day", text);
+  assert.equal(kind(429, "error code: 1027"), "day");
+  assert.equal(kind(500, "database or disk is full: SQLITE_FULL"), "space");
+  assert.equal(kind(500, "error code: 1101"), "maybe");
+  for (const [status, text] of [[500, "failed"], [500, "unknown operation"], [502, "error code: 502"], [522, "error code: 522"], [503, "error code: 1102"], [429, "error code: 1015"],
+    [503, "Durable Object is overloaded. Too many requests queued."], [500, "internal error; reference = 11010273"], [401, "not allowed"], [404, "error code: 1042"]] as const) assert.equal(kind(status, text), null, text);
+  assert.equal(limitOf(new Offline("x")), null);
+  assert.equal(limitOf(new Error("Exceeded allowed rows written in Durable Objects free tier")), null);
+});
+
+test("the quota is used up: said once, until it is clicked away, and again after the next time", () => atTime(async (pass) => {
+  const { p, stored, device } = await plugin();
+  await p.start();
+  const { serve } = g;
+  notices.length = 0;
+  g.serve = refuse(500, WRITTEN);
+  await p.tick();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!, /免费额度用完了.*后会自动恢复/);
+  assert.equal(lasting.length, 1, "stays");
+  assert.match(p.status, /免费额度用完了/);
+  for (let i = 0; i < 60; i++) { pass(MINUTE); await p.tick(); }
+  assert.equal(notices.length, 1, "not every minute");
+  // With nothing to write the cloud may still answer. That does not make the next refusal a new one.
+  g.serve = serve;
+  pass(MINUTE);
+  await p.tick();
+  assert.match(p.status, /^已同步 /);
+  g.serve = refuse(500, WRITTEN);
+  pass(MINUTE);
+  await p.tick();
+  assert.equal(notices.length, 1);
+  // A restart of Obsidian on the same day.
+  p.onunload();
+  p.engine = null;
+  await p.start();
+  assert.equal(notices.length, 1);
+  // Cloudflare counts anew, a little late.
+  while (Date.now() < nextDay(stored.get("antist-simple-sync-last") as number) + 10 * MINUTE) pass(MINUTE);
+  await p.tick();
+  assert.equal(notices.length, 1, "still the old day's trouble");
+  g.serve = serve;
+  device.put("n.md", "一");
+  pass(MINUTE);
+  await p.tick();
+  assert.match(p.status, /^已同步 /);
+  assert.equal(stored.get("antist-simple-sync-limit"), null);
+  g.serve = refuse(500, WRITTEN);
+  pass(5 * 60 * MINUTE);
+  await p.tick();
+  assert.equal(notices.length, 2, "the next time it is used up");
+}));
+
+test("used up again on a later day, without a good sync in between: said again, with the new time", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  await p.start();
+  notices.length = 0;
+  g.serve = refuse(500, WRITTEN);
+  await p.tick();
+  pass(DAY);
+  await p.tick();
+  const about = notices.filter((n) => n.includes("额度用完了"));
+  assert.equal(about.length, 2);
+  assert.notEqual(about[0], about[1]);
+}));
+
+test("a cloud of the old kind that only fails: said as a possibility, after some minutes", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  await p.start();
+  const { serve } = g;
+  notices.length = 0;
+  g.serve = refuse(500, "error code: 1101");
+  await p.tick();
+  assert.doesNotMatch(notices.join(), /额度/);
+  for (let i = 0; i < 30; i++) { pass(MINUTE); await p.tick(); }
+  const about = notices.filter((n) => n.includes("额度"));
+  assert.equal(about.length, 1);
+  assert.match(about[0]!, /可能是今天的/);
+  // And a fault that passes by itself says nothing about a quota.
+  g.serve = serve;
+  pass(MINUTE);
+  await p.tick();
+  notices.length = 0;
+  g.serve = refuse(500, "error code: 1101");
+  await p.tick();
+  pass(MINUTE);
+  await p.tick();
+  g.serve = serve;
+  pass(MINUTE);
+  await p.tick();
+  assert.doesNotMatch(notices.join(), /额度/);
+}));
+
+test("a cloud of the old kind tells it once and then only fails: still the same quota", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  await p.start();
+  notices.length = 0;
+  g.serve = refuse(500, WRITTEN);
+  await p.tick();
+  g.serve = refuse(500, "error code: 1101");
+  for (let i = 0; i < 10; i++) { pass(MINUTE); await p.tick(); }
+  assert.equal(notices.length, 1);
+  assert.match(p.status, /免费额度用完了/);
+}));
+
+test("the storage is full: said once, and not as something that goes away by itself", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  await p.start();
+  notices.length = 0;
+  g.serve = refuse(500, "database or disk is full: SQLITE_FULL");
+  for (let i = 0; i < 3 * 1440; i += 30) { await p.tick(); pass(30 * MINUTE); }
+  const about = notices.filter((n) => n.includes("存储空间满了"));
+  assert.equal(about.length, 1);
+  assert.match(about[0]!, /不会自己恢复/);
+  assert.doesNotMatch(notices.join(), /免费额度用完了/);
+}));
+
+test("an ordinary fault of the cloud says nothing about a quota", () => atTime(async (pass) => {
+  const { p } = await plugin();
+  await p.start();
+  notices.length = 0;
+  g.serve = refuse(500, "failed");
+  for (let i = 0; i < 30; i++) { pass(MINUTE); await p.tick(); }
+  assert.equal(notices.length, 1);
+  assert.doesNotMatch(notices.join(), /额度/);
+  assert.equal(lasting.length, 0);
+}));
+
+test("Obsidian is not in front: the system says it too, and where that is impossible nothing breaks", () => atTime(async () => {
+  const told: string[] = [];
+  const system = (permission: string, broken = false) => Object.assign(class { constructor(title: string, { body }: { body: string }) { if (broken) throw new TypeError("Illegal constructor"); told.push(`${title}: ${body}`); } }, { permission });
+  const good = g.Notification;
+  const cases = [[system("granted"), false, 1], [system("granted"), true, 0], [system("denied"), false, 0], [system("granted", true), false, 0], [undefined, false, 0]] as const;
+  for (const [api, isInFront, expected] of cases) {
+    const { p } = await plugin();
+    await p.start();
+    notices.length = told.length = 0;
+    g.Notification = api;
+    g.activeDocument = { hasFocus: () => isInFront };
+    g.serve = refuse(500, WRITTEN);
+    await p.tick();
+    await p.tick();
+    assert.equal(told.length, expected);
+    assert.equal(notices.length, 1, "inside Obsidian in any case");
+  }
+  g.Notification = good;
+  g.activeDocument = { hasFocus: () => true };
+}));
+
+test("a sync that takes much longer than the pause: it runs once, and nothing is sent twice", async () => {
+  /** "minutes" go by during the sync: none, as many as one message may take at most, or too many for it. */
+  const upload = async (minutes: "none" | "slow" | "stuck") => {
+    const { p, w, device } = await plugin();
+    await p.start();
+    for (let i = 0; i < 600; i++) device.put(`${i}.md`, `note ${i} ${"x".repeat(40_000)}`);
+    const { serve } = g;
+    const asked: string[] = [];
+    let [now, most] = [0, 0];
+    g.serve = async (o: { url: string }) => {
+      asked.push(o.url.split("/").pop()!);
+      most = Math.max(most, ++now);
+      await new Promise((go) => setTimeout(go, 15));
+      now--;
+      return serve(o);
+    };
+    const engines = new Set([p.engine]);
+    void p.sync();
+    let [activity, ticks] = [-1, 0];
+    for (let i = 0; p.engine === null || p.engine.isRunning || p.starting !== null; i++) {
+      assert.ok(i < 5000, "ends some time");
+      if (p.engine?.activity !== activity) [activity, ticks] = [p.engine?.activity ?? 0, 0];
+      // A message fails after five minutes at the latest, and the sixth without any progress means stuck.
+      if (minutes === "slow" && ticks++ < 5) {
+        await Promise.all([p.tick(), p.syncIfAuto(), p.sync(true)]);
+        p.edited();
+      } else if (minutes === "stuck" && i % 40 === 39 && engines.size < 4) {
+        for (let n = 0; n < 7; n++) void p.tick();
+      }
+      if (p.engine) engines.add(p.engine);
+      await new Promise((go) => setTimeout(go, 2));
+    }
+    assert.match(p.status, /^已同步 /);
+    const pc = await new Device(w, "pc").start({ setup, vault: await openVault(dataKey) });
+    await pc.engine.sync();
+    assert.equal(pc.files.size, 600, "each note once");
+    assert.deepEqual(pc.all(), device.all());
+    assert.equal(device.files.size, 600);
+    return { asked, most, engines: engines.size };
+  };
+  const calm = await upload("none");
+  assert.ok(calm.asked.length > 10, `takes many messages: ${calm.asked.length}`);
+  assert.deepEqual(await upload("slow"), calm);
+  const stuck = await upload("stuck");
+  assert.ok(stuck.engines > 1, "was started over");
+});
+
+test("the plugin counts what it did, for the page that explains it, and forgets it when it is disconnected", async () => {
+  const { p, w, device } = await plugin();
+  await p.start();
+  device.put("n.md", "一。\n\n二。\n");
+  await p.sync();
+  await p.sync();
+  const pc = await new Device(w, "pc").start({ setup, vault: await openVault(dataKey) });
+  await pc.engine.sync();
+  pc.put("n.md", "一电脑。\n\n二。\n");
+  device.put("n.md", "一。\n\n二手机。\n");
+  await pc.engine.sync();
+  await p.sync();
+  const { since, ...count } = p.count;
+  assert.ok(Math.abs(since - Date.now()) < MINUTE);
+  assert.deepEqual(count, { syncs: 4, idle: 2, sent: 2, received: 0, merged: 1 });
+  p.counted({ sent: 0, received: 0, merged: 0, waiting: ["n.md"], errors: [] });
+  assert.deepEqual([p.count.syncs, p.count.idle], [5, 2], "something was left to do");
+  p.app.secretStorage.setSecret = () => {};
+  await p.disconnect();
+  assert.equal(p.count.syncs, 0);
+});
+
+test("the settings say how often it really syncs, in every language", () => {
+  for (const language of ["zh", "en", "ja"]) {
+    const t = wordsFor(language);
+    assert.match(t.everyDesc(1), /每分钟|once a minute|1 分ごと/);
+    assert.match(t.everyDesc(30), /30/);
+    assert.match(t.everyWrong(30), /1440.*30/);
+    assert.doesNotMatch(t.autoDesc, /每分钟|minute|分ごと/, "only the row that knows the number says it");
+  }
 });

@@ -12,8 +12,12 @@ function* texts(o: object, at = ""): Generator<[string, string, unknown[]]> {
   for (const [k, v] of Object.entries(o)) {
     if (typeof v === "string") yield [at + k, v, []];
     else if (typeof v === "function") {
-      const given = Array.from({ length: v.length }, (_, i) => 41 + i);
-      yield [at + k, v(...given), given];
+      const given: unknown[] = Array.from({ length: v.length }, (_, i) => 41 + i);
+      if (k !== "counted") yield [at + k, v(...given), given];
+      else {
+        const counts = { syncs: 51, idle: 52, sent: 53, received: 54, merged: 55 };
+        yield [at + k, v(41, counts), [41, ...Object.values(counts)]];
+      }
     } else if (!Array.isArray(v)) yield* texts(v, `${at}${k}.`);
     else for (const [i, text] of v.entries()) yield [`${at}${k}.${i}`, text, []];
   }
@@ -76,5 +80,46 @@ test("no other file of the plugin speaks a fixed language", () => {
       const line = readFileSync(`${folder}/${file}`, "utf8").split("\n").find((l) => HAN.test(l) || KANA.test(l));
       assert.equal(line, undefined, `${folder}/${file}`);
     }
+  }
+});
+
+// -------------------------------------------------------------- the longer texts, which are also read on GitHub
+
+const doc = (name: string, language: string) => readFileSync(new URL(`../docs/${name}.${language}.md`, import.meta.url), "utf8").replaceAll("\r", "");
+const code = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+
+test("the longer texts say the same in every language", () => {
+  const shape = (text: string) => text.split("\n").map((l) => /^(#+ |- |\d+\. |```\w*|\*\*|  \w)/.exec(l)?.[1] ?? (l === "" ? "" : "text"));
+  for (const name of ["how", "terms"]) {
+    const en = doc(name, "en");
+    assert.match(en, /^# .+\n\n/);
+    assert.ok(!HAN.test(en) && !KANA.test(en));
+    for (const language of ["zh", "ja"]) {
+      const other = doc(name, language);
+      assert.deepEqual(shape(other), shape(en), `${name}.${language}`);
+      const links = (text: string) => text.match(/https:[^)\s]+/g);
+      assert.deepEqual(links(other), links(en));
+      assert.equal(KANA.test(other), language === "ja");
+    }
+  }
+});
+
+test("what the explanation promises is what the program and its tests do", () => {
+  const number = (path: string, pattern: RegExp) => {
+    const found = pattern.exec(code(path))?.[1];
+    assert.ok(found, `${path} must match ${pattern}`);
+    return found.replace("_", "");
+  };
+  const rounds = number("test/chaos.test.ts", /ROUNDS \?\? (\d+)/);
+  const worlds = number("test/chaos.test.ts", /SEEDS \?\? (\d+)/);
+  const stuck = number("src/plugin/main.ts", /const STUCK = (\d+);/);
+  const [few, many, part] = /open\.length < (\d+) \|\| \(open\.length < (\d+) && open\.length < total \/ (\d+)\)/.exec(code("src/core/engine.ts"))!.slice(1);
+  assert.equal(number("src/plugin/pace.ts", /FIRST = (\d_\d+)/), "2000");
+  assert.equal(number("src/plugin/pace.ts", /LONGEST = (\d+_\d+)/), "60000");
+  assert.match(code("test/obsidian/button.mjs"), /press\(5000\)[^]*syncs - before <= 2/);
+  assert.equal(part, "5");
+  for (const language of ["en", "zh", "ja"]) {
+    const text = doc("how", language);
+    for (const n of [rounds, worlds, stuck, few, many, "60", "5,000"]) assert.match(text, new RegExp(`(?<![\\d,])${n}(?![\\d,]\\d)`), `${language} must mention ${n}`);
   }
 });

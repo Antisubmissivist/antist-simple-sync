@@ -6,13 +6,16 @@ import { MemoryLost, openState, type State } from "../core/state.ts";
 import { MESSAGE_SIZE, type Setup } from "../core/wire.ts";
 import { addPictures, SideButton, type State as Look, TabButton } from "./button.ts";
 import { type Claim, Cloudflare, NotMade, type Place, type Program } from "./cloudflare.ts";
+import { docsFor } from "./docs.ts";
+import { limitOf, Limits, nextDay, type Told } from "./limits.ts";
 import { isNote, Notes } from "./notes.ts";
 import { Pace } from "./pace.ts";
 import { ClaimModal, ConnectModal, DeletionModal, SettingTab, StartModal } from "./ui.ts";
-import { wordsFor, type Words } from "./words.ts";
+import { type Counted, wordsFor, type Words } from "./words.ts";
 
 /** Obsidian starts anew when its language is changed, and this with it. */
 export const t = wordsFor(getLanguage());
+export const docs = docsFor(getLanguage());
 
 /** What pulling a note down on a phone does: a setting of Obsidian's, and its value as long as nobody chose another. */
 const PULL = "mobilePullAction";
@@ -20,10 +23,14 @@ const PULL_DEFAULT = "command-palette:open";
 const SECRET = "antist-simple-sync";
 const EVERY = 60_000;
 const DAY = 24 * 3600_000;
-/** So many times a note that has to wait is tried again after a few seconds, then once a minute. */
+/** The longest pause between two automatic syncs, in minutes: a day. */
+const LONGEST = 24 * 60;
 /** So long after the last press, in milliseconds, nobody is playing with the button any more. */
 const RESTED = 1200;
+/** So many times a note that has to wait is tried again after a few seconds, then once a minute. */
 const QUICK_RETRIES = 3;
+/** After so many tries it only gets its turn together with everything else, however long the pause is. */
+const RETRIES = 10;
 /** Minutes, counted only while the app is awake, after which a sync without any progress is given up. */
 const STUCK = 6;
 const AFTER_EDIT = 5_000;
@@ -68,7 +75,10 @@ export default class SimpleSync extends Plugin {
   private askedAbout = "";
   private asking: DeletionModal | null = null;
   private readonly soon = debounce(() => void this.syncIfAuto(), AFTER_EDIT, true);
-  private readonly pace = new Pace(() => void this.sync(true));
+  readonly pace = new Pace(() => void this.sync(true));
+  private readonly limits = new Limits(
+    () => this.app.loadLocalStorage("antist-simple-sync-limit") as Told | null,
+    (told) => this.app.saveLocalStorage("antist-simple-sync-limit", told));
 
   override onload(): void {
     this.notes = new Notes(this.app);
@@ -124,6 +134,33 @@ export default class SimpleSync extends Plugin {
   set auto(on: boolean) {
     this.app.saveLocalStorage("antist-simple-sync-auto", on ? null : "off");
     if (on) void this.sync();
+  }
+
+  /** Minutes from one automatic sync to the next, on this device. */
+  get every(): number {
+    const n = this.app.loadLocalStorage("antist-simple-sync-every") as unknown;
+    return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= LONGEST ? n : 1;
+  }
+  /** False, and nothing changes, unless it is a whole number of minutes up to a day. */
+  setEvery(text: string): boolean {
+    const typed = text.normalize("NFKC").trim(); // also the wide digits of Chinese and Japanese keyboards
+    const n = /^\d{1,4}$/.test(typed) ? Number(typed) : 0;
+    if (n < 1 || n > LONGEST) return false;
+    this.app.saveLocalStorage("antist-simple-sync-every", n);
+    return true;
+  }
+
+  /** What was done on this device so far. Shown in the settings, and never sent anywhere. */
+  get count(): Count {
+    return (this.app.loadLocalStorage("antist-simple-sync-count") as Count | null) ?? { since: Date.now(), syncs: 0, idle: 0, sent: 0, received: 0, merged: 0 };
+  }
+  private counted({ sent, received, merged, waiting, errors }: Report): void {
+    const { count } = this;
+    const isIdle = sent + received + merged + waiting.length + errors.length === 0;
+    this.app.saveLocalStorage("antist-simple-sync-count", {
+      since: count.since, syncs: count.syncs + 1, idle: count.idle + (isIdle ? 1 : 0),
+      sent: count.sent + sent, received: count.received + received, merged: count.merged + merged,
+    } satisfies Count);
   }
 
   /** All that another device needs in order to join, besides the password. Shown as a QR code. */
@@ -241,6 +278,8 @@ export default class SimpleSync extends Plugin {
     this.app.secretStorage.setSecret(SECRET, "");
     this.app.saveLocalStorage("antist-simple-sync-connected", null);
     this.app.saveLocalStorage("antist-simple-sync-last", null);
+    this.app.saveLocalStorage("antist-simple-sync-limit", null);
+    this.app.saveLocalStorage("antist-simple-sync-count", null);
     this.look = "off";
     this.show(t.notConnected);
     this.tab.update();
@@ -299,7 +338,7 @@ export default class SimpleSync extends Plugin {
     const { vault, workspace } = this.app;
     const changed = () => {
       if (this.engine?.isRunning) return;
-      this.soon();
+      this.edited();
       this.pace.reset();
     };
     this.registerEvent(vault.on("modify", changed));
@@ -311,7 +350,7 @@ export default class SimpleSync extends Plugin {
     this.registerEvent(vault.on("rename", (file, from) => {
       if (!isNote(file) || this.notes.wasOwnRename(from, file.path)) return;
       void this.engine?.renamed(from, file.path);
-      this.soon();
+      this.edited();
     }));
     this.registerEvent(workspace.on("editor-change", (_editor, info) => {
       if (info.file) this.notes.typedIn(info.file.path);
@@ -329,7 +368,7 @@ export default class SimpleSync extends Plugin {
 
   private stuckFor = 0;
   private lastActivity = -1;
-  private quickRetries = 0;
+  private retries = 0;
 
   /** Once a minute while the app is awake. */
   private async tick(): Promise<void> {
@@ -348,14 +387,29 @@ export default class SimpleSync extends Plugin {
       this.onunload();
     }
     if (this.engine === null) await this.start();
-    else await this.syncIfAuto();
+    else if (this.isDue) await this.syncIfAuto();
+  }
+
+  /** The next pause starts here. Zero if something has to be tried again sooner. */
+  private syncedAt = 0;
+  /**
+   * For the minute's turn. Opening Obsidian, coming back, leaving, being online again and pressing the
+   * button sync at once, whatever pause was chosen. What failed or has to wait is tried every minute.
+   */
+  private get isDue(): boolean {
+    const passed = Date.now() - this.syncedAt;
+    return this.every === 1 || passed < 0 || passed > (this.every - 0.5) * EVERY;
+  }
+  /** With a longer pause, changes are collected until it is over. */
+  private edited(): void {
+    if (this.every === 1) this.soon();
   }
 
   /** A device that has not synced for days must say so, even if every single attempt was just offline. */
   private warnIfLongAgo(): void {
     const last = this.app.loadLocalStorage("antist-simple-sync-last") as number | null;
     const warned = (this.app.loadLocalStorage("antist-simple-sync-warned") as number | null) ?? 0;
-    if (last === null || !this.connected || Date.now() - last < DAY || Date.now() - warned < DAY) return;
+    if (last === null || !this.connected || Date.now() - last < DAY + (this.every - 1) * EVERY || Date.now() - warned < DAY) return;
     this.app.saveLocalStorage("antist-simple-sync-warned", Date.now());
     const days = Math.floor((Date.now() - last) / DAY);
     new Notice(t.longAgo(days) + (this.auto ? t.longAgoWhy : t.longAgoOff), 0);
@@ -439,12 +493,18 @@ export default class SimpleSync extends Plugin {
       if (engine !== this.engine) return;
       this.app.saveLocalStorage("antist-simple-sync-last", Date.now()); // single files may have had a problem
       if (this.claimIsOver) this.keepClaim(undefined); // it still exists, so it was confirmed
+      this.limits.well(Date.now());
+      this.counted(report);
       this.done(report, byHand);
     } catch (e) {
       if (engine !== this.engine) return;
+      this.syncedAt = 0;
       if (e instanceof MemoryLost && (await this.reloadOnce())) return;
+      const claimed = this.connection()?.claim === undefined;
+      const hit = claimed || limitOf(e) !== "maybe" ? this.limits.hit(e, Date.now()) : null;
+      if (hit !== null) return this.limited(limitText(hit), hit.isNew, byHand);
       const unreachable = e instanceof Offline || (e instanceof CloudError && (e.status === 404 || e.status >= 500));
-      if (unreachable && this.connection()?.claim !== undefined) {
+      if (unreachable && !claimed) {
         // A new address takes some minutes to work, and each minute it is tried again.
         if (!this.claimIsOver) return this.show(t.cloudWaking);
         // Cloudflare takes an unconfirmed cloud away together with its address, which looks like being offline.
@@ -470,8 +530,9 @@ export default class SimpleSync extends Plugin {
   }
 
   private done(report: Report, byHand: boolean): void {
-    if (report.waiting.length === 0) this.quickRetries = 0;
-    else if (this.quickRetries++ < QUICK_RETRIES) this.soon();
+    this.retries = report.waiting.length === 0 && !report.unfinished ? 0 : this.retries + 1;
+    this.syncedAt = this.retries === 0 || this.retries > RETRIES ? Date.now() : 0;
+    if (this.retries > 0 && this.retries <= QUICK_RETRIES) this.soon();
     const { here, there } = report.held;
     if (here.length + there.length > 0) {
       this.lastProblem = "";
@@ -536,6 +597,18 @@ export default class SimpleSync extends Plugin {
     this.lastProblem = text;
   }
 
+  /** The free quota is used up. Trying more often than usual would not help. */
+  private limited(text: string, isNew: boolean, byHand: boolean): void {
+    this.syncedAt = Date.now();
+    if (isNew) {
+      this.hush();
+      this.owed = false;
+      new Notice(text, 0); // stays until it is clicked
+      tellOutside(text);
+    }
+    this.problem(text, byHand && !isNew);
+  }
+
   private show(text: string): void {
     this.status = text;
     this.bar?.setText(fitsBar(text) ? text : t.trouble);
@@ -558,6 +631,9 @@ export default class SimpleSync extends Plugin {
     };
   }
 }
+
+/** Since when, in milliseconds. */
+export interface Count extends Counted { since: number }
 
 /** What a request answers. Whatever goes wrong on the way, or takes longer than `ms`, counts as being offline. */
 async function inTime<T>(ms: number, request: Promise<T>): Promise<T> {
@@ -595,6 +671,21 @@ function reason(message: string): string {
   return known === undefined ? message : t.note[known[1]];
 }
 
+function limitText({ limit, until }: Told): string {
+  if (limit === "space") return t.cloudFull;
+  return limit === "day" ? t.quotaUsed(stamp(until)) : t.quotaMaybe(stamp(until));
+}
+
+/** As a message of the system, if Obsidian is not in front. Phones do not offer this to plugins. */
+function tellOutside(text: string): void {
+  if (activeDocument.hasFocus() || typeof Notification !== "function" || Notification.permission !== "granted") return;
+  try {
+    new Notification("Antist Simple Sync", { body: text });
+  } catch (e) {
+    console.warn("[antist-simple-sync]", e); // the message inside Obsidian is there in any case
+  }
+}
+
 export function explain(e: unknown): string {
   if (e instanceof Offline) return t.offline;
   if (e instanceof MemoryLost) return t.memoryLost;
@@ -602,10 +693,8 @@ export function explain(e: unknown): string {
   if (e instanceof CloudError) {
     if (e.status === 401) return t.keyWrong;
     if (e.status === 404) return t.cloudGone;
-    if (/SQLITE_FULL|disk is full|allowed storage/i.test(e.message)) return t.cloudFull;
-    // Cloudflare counts anew at midnight UTC.
-    if (e.status === 429 || /1027|free tier|exceeded/i.test(e.message)) return t.quotaUsed(stamp(Math.ceil(Date.now() / DAY) * DAY));
-    return t.cloudTrouble(e.status);
+    const limit = limitOf(e);
+    return limit === null || limit === "maybe" ? t.cloudTrouble(e.status) : limitText({ limit, until: nextDay(Date.now()) });
   }
   console.error("[antist-simple-sync]", e);
   return t.failed(reason(e instanceof Error ? e.message : String(e)));

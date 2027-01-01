@@ -1,10 +1,11 @@
-import { type App, Modal, Notice, PluginSettingTab, Setting, type SettingDefinitionRender } from "obsidian";
+import { type App, Component, MarkdownRenderer, Modal, Notice, PluginSettingTab, Setting, type SettingDefinitionRender } from "obsidian";
 import qrcode from "qrcode-generator";
 import type { Held, OldVersion } from "../core/engine.ts";
 import { isText } from "../core/resolve.ts";
 import { type Claim, PRIVACY, TERMS } from "./cloudflare.ts";
+import { type Page, REPOSITORY } from "./docs.ts";
 import type SimpleSync from "./main.ts";
-import { explain, stamp, t } from "./main.ts";
+import { docs, explain, stamp, t } from "./main.ts";
 
 /** One row of the settings. Obsidian's settings search finds it by name, description and aliases. */
 interface Row extends SettingDefinitionRender { render: (row: Setting) => void | (() => void) }
@@ -19,7 +20,7 @@ export class SettingTab extends PluginSettingTab {
 
   /** Asked again on `update()`, which the plugin calls when it was connected or disconnected. */
   override getSettingDefinitions(): Row[] {
-    return this.plugin.connected ? connectedRows(this.plugin) : startRows(this.plugin, () => {});
+    return this.plugin.connected ? connectedRows(this.plugin) : [...startRows(this.plugin, () => {}), ...aboutRows(this.plugin)];
   }
 }
 
@@ -29,6 +30,7 @@ function connectedRows(plugin: SimpleSync): Row[] {
     name: t.claimTitle, desc: t.claimText(stamp(claim.by).slice(-5)),
     render: (row) => claimButtons(row, plugin, claim, () => {}),
   }];
+  let showEvery = () => {};
   return [...unconfirmed, {
     name: t.sync, aliases: t.syncAliases,
     render: (row) => {
@@ -45,7 +47,34 @@ function connectedRows(plugin: SimpleSync): Row[] {
   }, {
     name: t.auto, desc: t.autoDesc + (plugin.pulls ? t.pullDesc : ""), aliases: t.autoAliases,
     render: (row) => {
-      row.addToggle((toggle) => toggle.setValue(plugin.auto).onChange((v) => (plugin.auto = v)));
+      row.addToggle((toggle) => toggle.setValue(plugin.auto).onChange((v) => {
+        plugin.auto = v;
+        showEvery();
+      }));
+    },
+  }, {
+    name: t.every, desc: everyDesc(plugin), aliases: t.everyAliases,
+    render: (row) => {
+      row.addText((input) => {
+        const { inputEl } = input.setValue(String(plugin.every));
+        inputEl.inputMode = "numeric";
+        showEvery = () => {
+          row.setDesc(everyDesc(plugin));
+          row.descEl.removeClass("mod-warning");
+        };
+        input.onChange((typed) => {
+          const isGood = plugin.setEvery(typed);
+          showEvery();
+          if (isGood) return;
+          row.setDesc(t.everyWrong(plugin.every));
+          row.descEl.addClass("mod-warning");
+        });
+        // Whatever was typed, in the end the field shows what really holds.
+        inputEl.addEventListener("blur", () => {
+          input.setValue(String(plugin.every));
+          showEvery();
+        });
+      });
     },
   }, {
     name: t.history, desc: t.historyDesc, aliases: t.historyAliases,
@@ -62,8 +91,29 @@ function connectedRows(plugin: SimpleSync): Row[] {
     render: (row) => {
       row.addButton((b) => b.setButtonText(t.leave).onClick(() => plugin.disconnect()));
     },
+  }, ...aboutRows(plugin)];
+}
+
+function aboutRows(plugin: SimpleSync): Row[] {
+  return [{
+    name: docs.how.title, desc: t.howDesc, aliases: t.howAliases,
+    render: (row) => {
+      row.addButton((b) => b.setButtonText(t.open).onClick(() => new HowModal(plugin).open()));
+    },
+  }, {
+    name: docs.terms.title, desc: t.rulesDesc, aliases: t.rulesAliases,
+    render: (row) => {
+      row.addButton((b) => b.setButtonText(t.open).onClick(() => new PageModal(plugin.app, docs.terms).open()));
+    },
+  }, {
+    name: t.source, desc: REPOSITORY, aliases: t.sourceAliases,
+    render: (row) => {
+      row.addButton((b) => b.setButtonText(t.open).onClick(() => window.open(REPOSITORY)));
+    },
   }];
 }
+
+const everyDesc = ({ auto, every }: SimpleSync) => (auto ? t.everyDesc(every) : t.everyOff);
 
 /** As long as nothing is connected: one button, and how to join if there is a cloud already. */
 function startRows(plugin: SimpleSync, chosen: () => void): Row[] {
@@ -84,6 +134,49 @@ export class StartModal extends Modal {
     super(plugin.app);
     this.setTitle(t.connectDevice);
     for (const { name, desc, render } of startRows(plugin, () => this.close())) render(new Setting(this.contentEl).setName(name).setDesc(desc ?? ""));
+  }
+}
+
+/** One of the longer texts. */
+class PageModal extends Modal {
+  protected readonly parts = new Component();
+  private readonly page: Page;
+
+  constructor(app: App, page: Page) {
+    super(app);
+    this.page = page;
+    this.setTitle(page.title);
+  }
+  override onOpen(): void {
+    this.parts.load();
+    void MarkdownRenderer.render(this.app, this.page.text, this.contentEl.createDiv({ cls: "markdown-rendered" }), "", this.parts);
+  }
+  override onClose(): void {
+    this.parts.unload();
+  }
+}
+
+/** What happens behind the button, with the button itself to try it out. */
+class HowModal extends PageModal {
+  constructor(plugin: SimpleSync) {
+    super(plugin.app, docs.how);
+    if (!plugin.connected) return;
+    let presses = 0;
+    const before = plugin.count.syncs;
+    const tried = new Setting(this.contentEl).setName(t.tryIt);
+    const soFar = new Setting(this.contentEl).setName(t.soFar);
+    const show = () => {
+      const { count, pace } = plugin;
+      tried.setDesc(t.tried(presses, Math.max(0, count.syncs - before), pace.seconds));
+      soFar.setDesc(t.counted(stamp(count.since).slice(0, 10), count));
+    };
+    tried.addButton((b) => b.setButtonText(t.syncNow).setCta().onClick(() => {
+      presses++;
+      plugin.press();
+      show();
+    }));
+    show();
+    this.parts.registerInterval(window.setInterval(show, 250));
   }
 }
 
@@ -119,6 +212,8 @@ class CreateModal extends Modal {
     passwordRow(this.contentEl, t.passwordAgain, "", (v) => (again = v));
     this.contentEl.createEl("p", { text: t.terms });
     const links = this.contentEl.createEl("p");
+    rulesLink(links, plugin.app);
+    links.appendText(" · ");
     links.createEl("a", { text: t.termsLink, href: TERMS });
     links.appendText(" · ");
     links.createEl("a", { text: t.privacyLink, href: PRIVACY });
@@ -132,6 +227,13 @@ class CreateModal extends Modal {
       return problem;
     });
   }
+}
+
+function rulesLink(parent: HTMLElement, app: App): void {
+  parent.createEl("a", { text: docs.terms.title, href: "#" }).addEventListener("click", (e) => {
+    e.preventDefault();
+    new PageModal(app, docs.terms).open();
+  });
 }
 
 /** What is left to do for the person. Comes again shortly before it is too late. */
@@ -159,6 +261,8 @@ export class ConnectModal extends Modal {
     this.setTitle(t.connectDevice);
     let password = "";
     passwordRow(this.contentEl, t.password, t.passwordNew, (v) => (password = v));
+    const rules = this.contentEl.createEl("p", { text: t.rulesAgreed });
+    rulesLink(rules, plugin.app);
     submit(this.contentEl, t.connect, t.connecting, async () => {
       const problem = await plugin.connect(code, password, {
         sameAgain: () => askAgain(plugin.app, password),

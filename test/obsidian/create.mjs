@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { wordsFor } from "../../src/plugin/words.ts";
-import { files, launch, quit, sleep, sync, write } from "./app.mjs";
+import { files, launch, quit, sleep, sync, title, write } from "./app.mjs";
 import { fakeCloudflare } from "./fake-cloudflare.mjs";
 
 const [root, port, language = "zh", pictures] = process.argv.slice(2);
@@ -66,8 +66,8 @@ const connect = async () => {
 };
 try {
   await Promise.all([pc, other].map(prepare));
-  await step("two rows in the settings, and nowhere a code", async () => {
-    assert.deepEqual(await settings(), [t.toCloudflare, t.another]);
+  await step("one button in the settings, the pages about the plugin, and nowhere a code", async () => {
+    assert.deepEqual(await settings(), [t.toCloudflare, t.another, title("how", language), title("terms", language), t.source]);
     await closeSettings();
     for (const n of ["a.md", "b/c.md"]) {
       if (n.includes("/")) await pc.run(async () => { await window.app.vault.createFolder("b"); });
@@ -75,6 +75,15 @@ try {
     }
     await connect();
     await shot("1-create");
+  });
+  await step("the terms of the plugin can be read before agreeing to them", async () => {
+    const terms = title("terms", language);
+    await pc.run((terms) => [...document.querySelectorAll(".modal a")].find((a) => a.textContent === terms).click(), terms);
+    const text = await until("the terms", () => shown(pc, terms));
+    await until("their text", async () => (await shown(pc, terms)).includes("MIT"));
+    assert.ok(text !== null);
+    await pc.run(() => [...document.querySelectorAll(".modal")].at(-1).querySelector(".modal-close-button, .modal-header-button").click());
+    await until("the form again", async () => (await shown(pc, terms)) === null && (await shown(pc, t.toCloudflare)) !== null);
   });
   await step("two different passwords: said, and Cloudflare is not asked", async () => {
     await press(pc, t.toCloudflare, t.agree, [PASSWORD, "anders anders"]);

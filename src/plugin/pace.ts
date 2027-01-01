@@ -33,6 +33,11 @@ export class Pace {
     return false;
   }
 
+  /** The pause after the last sync, in seconds. Zero if the next press counts at once. */
+  get seconds(): number {
+    return Date.now() < this.freeAt ? this.pause / 1000 : 0;
+  }
+
   /** There is something new to sync, so there is no reason to wait. */
   reset(): void {
     this.pause = this.freeAt = 0;

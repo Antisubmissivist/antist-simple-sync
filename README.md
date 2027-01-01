@@ -11,6 +11,7 @@ Keeps the notes in your vault the same on your computer and your phone, through 
 
 - **Your own Cloudflare account.** The plugin talks to the small server in the `server` folder, which runs in your account, and while setting it up to `api.cloudflare.com`. There is no server of the author, no telemetry and no advertising. It is not related to the plugins called "Simple Sync" and "SimpleSync", which need servers of another kind.
 - Cloudflare's [free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/) was enough in testing: the first upload of 4,600 files used 28% of one day's free writes. Cloudflare also sells paid plans; the plugin does not need one.
+- By using the plugin you agree to its [terms of use and privacy](docs/terms.en.md) ([中文](docs/terms.zh.md), [日本語](docs/terms.ja.md)). In short: the author collects nothing and never receives your notes.
 - The connection data and the key are kept in Obsidian's secret storage. What the device remembers about earlier syncs is kept outside the vault.
 
 ## Setting up
@@ -27,7 +28,10 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 ## Good to know
 
-- Syncing is automatic. The round arrows sync at once: on a computer in the left bar, on a phone at the top right of every note. Press them as often as you like: the pauses between real syncs double from 2 to 60 seconds, unless there is something new.
+- Syncing is automatic: when you open Obsidian or switch to or from it, a few seconds after each edit, and once a minute. With "Minutes between syncs" you choose a longer interval for this device, up to a day; edits then wait for it and go up together. Two syncs never run at once: if one takes longer than the interval, the next turn is skipped.
+- If Cloudflare's free quota is used up, a message tells you at once and stays until you click it. If Obsidian is not in front, the computer shows it as a system notification as well. Phones do not run Obsidian in the background, so there you see it when you open Obsidian. The daily quota comes back at 00:00 UTC; a full storage does not empty itself, and the message says which of the two it is.
+- [How it works behind the scenes](docs/how.en.md) ([中文](docs/how.zh.md), [日本語](docs/how.ja.md)) explains the architecture, what happens when things go wrong, and how every version is tested. The same page is in the plugin's settings, with a button to try out.
+- The round arrows sync at once: on a computer in the left bar, on a phone at the top right of every note. Press them as often as you like: the pauses between real syncs double from 2 to 60 seconds, unless there is something new.
 - On a phone the arrows also show how things stand: with a tick everything is synced, struck out something is wrong. Press them to read what it is.
 - On a phone, pulling a note down syncs too. The plugin changes Obsidian's setting "Pull-down command" for this once, and only if it still opens the command palette. Choose another command there and it stays that way. Switching the plugin off changes it back.
 - Phones do not let apps run in the background, so a phone syncs while Obsidian is open.
@@ -43,6 +47,10 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 想马上同步，就点圆箭头：电脑上在左侧栏，手机上在每篇笔记的右上角。手机上箭头中间有对勾，表示已经同步；有斜杠，表示出了问题，点一下就能看到原因。在手机上把笔记往下拉也会同步；想让下拉做别的事，可以在 Obsidian 设置里改“下拉命令”。
 
+平时每分钟自动同步一次，改完几秒后也会同步。想少用一点免费额度，可以在设置里填“每隔几分钟同步一次”，每台设备各填各的。Cloudflare 的免费额度用完时会马上通知你，通知点掉才会消失；电脑上 Obsidian 不在最前面时，还会发一条系统通知。手机在后台时收不到，打开 Obsidian 才会看到。
+
+[背后是怎么工作的](docs/how.zh.md) · [使用条款和隐私说明](docs/terms.zh.md)：作者不收集任何信息，也收不到你的笔记。使用这个插件，就表示你同意这份条款。
+
 ## 日本語の説明
 
 パソコンとスマートフォンの Obsidian のノートを自動で同じ状態に保ちます。保存先は自分の Cloudflare アカウントです。ノートはデバイス上で暗号化してから送信するため、クラウド側では読めません。両方のデバイスで別の場所を編集した場合はひとつにまとめ、同じ文を編集した場合は後から編集したほうを残し、もう一方は履歴に入れます。競合コピーは作りません。
@@ -51,9 +59,13 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 すぐに同期したいときは丸い矢印を押します。パソコンでは左のバー、スマートフォンでは各ノートの右上にあります。スマートフォンでは、矢印の中にチェックがあれば同期済み、斜線があれば問題が起きています。押すと理由が表示されます。スマートフォンでは、ノートを下に引っ張っても同期します。別の動作にしたい場合は、Obsidian の設定の「プルダウンコマンド」で変更できます。
 
+通常は 1 分ごとと編集の数秒後に自動で同期します。無料枠の使用を減らしたいときは、設定の「同期の間隔（分）」でデバイスごとに変更できます。Cloudflare の無料枠を使い切ると、すぐにお知らせします。お知らせは押すまで消えません。パソコンで Obsidian が手前にないときは、システムの通知も表示します。スマートフォンではバックグラウンドで動かないため、Obsidian を開いたときに表示されます。
+
+[裏側のしくみ](docs/how.ja.md) · [利用規約とプライバシー](docs/terms.ja.md)：作者は情報を一切収集せず、ノートを受け取ることもありません。このプラグインを使用すると、この規約に同意したことになります。
+
 ## For developers
 
-`src/core` holds merging, encryption and the sync itself and does not depend on Obsidian. `src/plugin` is the Obsidian side, with every text it shows in `words.ts`, `server` a Cloudflare Worker with one SQLite Durable Object.
+`src/core` holds merging, encryption and the sync itself and does not depend on Obsidian. `src/plugin` is the Obsidian side, with every text it shows in `words.ts` and the longer ones in `docs`, `server` a Cloudflare Worker with one SQLite Durable Object.
 
 ```
 npm run check    # types

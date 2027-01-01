@@ -12,7 +12,14 @@ export default {
     if (!(await allowed(request.headers.get("authorization") ?? "", env.ACCESS_TOKEN))) {
       return new Response("not allowed", { status: 401 });
     }
-    return env.VAULT.get(env.VAULT.idFromName("main")).fetch(request);
+    try {
+      return await env.VAULT.get(env.VAULT.idFromName("main")).fetch(request);
+    } catch (e) {
+      // With the free quota used up the object does not even start. Uncaught, this would reach the
+      // device as an error page that does not say why.
+      console.error("start", e);
+      return new Response(e instanceof Error ? e.message : "failed", { status: 503 });
+    }
   },
 };
 
