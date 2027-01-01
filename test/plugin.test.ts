@@ -17,7 +17,7 @@ const STANDIN = `
     addSettingTab() {} addCommand() {} registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler() {}
     registerInterval(id) { clearInterval(id); }
   }
-  export class PluginSettingTab {} export class Setting {} export class Modal { setTitle() {} open() {} }
+  export class PluginSettingTab { update() {} } export class Setting {} export class Modal { setTitle() {} open() {} }
   export class TextFileView {} export class MarkdownView extends TextFileView {} export class TFile {} export class TFolder {}
   export const normalizePath = (path) => path;
   export const debounce = () => () => { globalThis.soon = (globalThis.soon ?? 0) + 1; };

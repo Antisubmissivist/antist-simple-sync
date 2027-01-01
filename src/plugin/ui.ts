@@ -1,9 +1,12 @@
-import { type App, Modal, Notice, PluginSettingTab, Setting } from "obsidian";
+import { type App, Modal, Notice, PluginSettingTab, Setting, type SettingDefinitionRender } from "obsidian";
 import qrcode from "qrcode-generator";
 import type { Held, OldVersion } from "../core/engine.ts";
 import { isText } from "../core/resolve.ts";
 import type SimpleSync from "./main.ts";
 import { explain } from "./main.ts";
+
+/** One row of the settings. Obsidian's settings search finds it by name, description and aliases. */
+interface Row extends SettingDefinitionRender { render: (row: Setting) => void | (() => void) }
 
 export class SettingTab extends PluginSettingTab {
   private readonly plugin: SimpleSync;
@@ -13,67 +16,87 @@ export class SettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  override display(): void {
-    this.containerEl.empty();
-    this.plugin.onStatus = () => {};
-    if (this.plugin.connected) this.showConnected();
-    else this.showConnect();
-  }
-
-  override hide(): void {
-    this.plugin.onStatus = () => {};
-  }
-
-  private showConnect(): void {
-    connectForm(this.plugin, this.containerEl, "", () => this.display());
-  }
-
-  private showConnected(): void {
-    const { containerEl, plugin } = this;
-    const status = new Setting(containerEl).setName("同步").setDesc(plugin.status)
-      .addButton((b) => b.setButtonText("立即同步").setCta().onClick(() => void plugin.sync(true)));
-    plugin.onStatus = () => {
-      status.setDesc(plugin.status);
-    };
-    new Setting(containerEl).setName("自动同步").setDesc("改完几秒后、打开时，以及每分钟各看一次。")
-      .addToggle((t) => t.setValue(plugin.auto).onChange((v) => (plugin.auto = v)));
-    new Setting(containerEl).setName("找回旧内容").setDesc("被换掉的句子、删掉的笔记，都在这里。")
-      .addButton((b) => b.setButtonText("打开").onClick(() => new HistoryModal(plugin).open()));
-    new Setting(containerEl).setName("连接手机或其他电脑").setDesc("那台设备装好这个插件后，扫一下二维码，再填同一个密码。")
-      .addButton((b) => b.setButtonText("显示二维码").onClick(() => new InviteModal(plugin).open()));
-    new Setting(containerEl).setName("密码").setDesc("已设置。退出后，这台设备上的笔记原样保留，只是不再同步。")
-      .addButton((b) => b.setButtonText("退出").onClick(async () => {
-        await plugin.disconnect();
-        this.display();
-      }));
+  /** Asked again on `update()`, which the plugin calls when it was connected or disconnected. */
+  override getSettingDefinitions(): Row[] {
+    return this.plugin.connected ? connectedRows(this.plugin) : connectRows(this.plugin, "", () => {});
   }
 }
 
+function connectedRows(plugin: SimpleSync): Row[] {
+  return [{
+    name: "同步", aliases: ["立即同步", "sync"],
+    render: (row) => {
+      const show = () => {
+        row.setDesc(plugin.status);
+      };
+      show();
+      plugin.onStatus = show;
+      row.addButton((b) => b.setButtonText("立即同步").setCta().onClick(() => void plugin.sync(true)));
+      return () => {
+        if (plugin.onStatus === show) plugin.onStatus = () => {};
+      };
+    },
+  }, {
+    name: "自动同步", desc: "改完几秒后、打开时，以及每分钟各看一次。", aliases: ["auto sync"],
+    render: (row) => {
+      row.addToggle((t) => t.setValue(plugin.auto).onChange((v) => (plugin.auto = v)));
+    },
+  }, {
+    name: "找回旧内容", desc: "被换掉的句子、删掉的笔记，都在这里。", aliases: ["历史记录", "恢复", "回收站", "history", "restore"],
+    render: (row) => {
+      row.addButton((b) => b.setButtonText("打开").onClick(() => new HistoryModal(plugin).open()));
+    },
+  }, {
+    name: "连接手机或其他电脑", desc: "那台设备装好这个插件后，扫一下二维码，再填同一个密码。", aliases: ["连接码", "iPhone", "QR code"],
+    render: (row) => {
+      row.addButton((b) => b.setButtonText("显示二维码").onClick(() => new InviteModal(plugin).open()));
+    },
+  }, {
+    name: "密码", desc: "已设置。退出后，这台设备上的笔记原样保留，只是不再同步。", aliases: ["断开连接", "password", "disconnect"],
+    render: (row) => {
+      row.addButton((b) => b.setButtonText("退出").onClick(() => plugin.disconnect()));
+    },
+  }];
+}
+
 /** With a code from a QR code only the password is left to fill in. */
-function connectForm(plugin: SimpleSync, containerEl: HTMLElement, given: string, connected: () => void): void {
+function connectRows(plugin: SimpleSync, given: string, connected: () => void): Row[] {
   let code = given;
   let password = "";
+  const rows: Row[] = [{
+    name: "密码", desc: "笔记用它上锁后才上传。每台设备都填同一个。忘了密码，云端的笔记谁也打不开，包括你自己，请记在安全的地方。", aliases: ["password"],
+    render: (row) => {
+      row.addText((t) => {
+        t.inputEl.type = "password";
+        t.setValue(password).onChange((v) => (password = v));
+      });
+    },
+  }, {
+    name: "连接这台设备", aliases: ["同步", "sync", "connect"],
+    render: (row) => {
+      row.addButton((b) => b.setButtonText("连接").setCta().onClick(async () => {
+        b.setDisabled(true).setButtonText("连接中…");
+        row.setDesc("");
+        const problem = await plugin.connect(code, password, {
+          sameAgain: () => askAgain(plugin.app, password),
+          join: (cloud, here) => askJoin(plugin.app, cloud, here),
+        });
+        if (problem === null) return connected();
+        row.setDesc(problem);
+        row.descEl.addClass("mod-warning");
+        b.setDisabled(false).setButtonText("连接");
+      }));
+    },
+  }];
   if (given === "") {
-    new Setting(containerEl).setName("连接码").setDesc("手机上不用填这个：在电脑的设置里点“显示二维码”，用相机扫一下就行。")
-      .addText((t) => t.setPlaceholder("粘贴连接码").onChange((v) => (code = v)));
+    rows.unshift({
+      name: "连接码", desc: "手机上不用填这个：在电脑的设置里点“显示二维码”，用相机扫一下就行。", aliases: ["二维码", "QR code"],
+      render: (row) => {
+        row.addText((t) => t.setPlaceholder("粘贴连接码").setValue(code).onChange((v) => (code = v)));
+      },
+    });
   }
-  new Setting(containerEl).setName("密码")
-    .setDesc("笔记用它上锁后才上传。每台设备都填同一个。忘了密码，云端的笔记谁也打不开，包括你自己，请记在安全的地方。")
-    .addText((t) => {
-      t.inputEl.type = "password";
-      t.onChange((v) => (password = v));
-    });
-  const message = containerEl.createEl("p", { cls: "mod-warning" });
-  new Setting(containerEl).addButton((b) => b.setButtonText("连接").setCta().onClick(async () => {
-    b.setDisabled(true).setButtonText("连接中…");
-    const problem = await plugin.connect(code, password, {
-      sameAgain: () => askAgain(plugin.app, password),
-      join: (cloud, here) => askJoin(plugin.app, cloud, here),
-    });
-    if (problem === null) return connected();
-    message.setText(problem);
-    b.setDisabled(false).setButtonText("连接");
-  }));
+  return rows;
 }
 
 /** Opened by scanning the QR code. */
@@ -81,10 +104,13 @@ export class ConnectModal extends Modal {
   constructor(plugin: SimpleSync, code: string) {
     super(plugin.app);
     this.setTitle("连接这台设备");
-    connectForm(plugin, this.contentEl, code, () => {
+    const connected = () => {
       this.close();
       new Notice("连接好了，开始同步。");
-    });
+    };
+    for (const { name, desc, render } of connectRows(plugin, code, connected)) {
+      render(new Setting(this.contentEl).setName(name).setDesc(desc ?? ""));
+    }
   }
 }
 
@@ -173,7 +199,7 @@ export class DeletionModal extends Modal {
     };
     new Setting(this.contentEl)
       .addButton((b) => b.setButtonText("不删，全部留下").setCta().onClick(() => void choose("restore")))
-      .addButton((b) => b.setButtonText("删掉").setWarning().onClick(() => void choose("delete")));
+      .addButton((b) => b.setButtonText("删掉").setDestructive().onClick(() => void choose("delete")));
   }
 }
 

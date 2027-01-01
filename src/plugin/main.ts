@@ -36,6 +36,7 @@ export default class SimpleSync extends Plugin {
 
   private state: (State & { close(): void }) | null = null;
   private notes!: Notes;
+  private tab!: SettingTab;
   private bar: HTMLElement | null = null;
   private lastProblem = "";
   private askedAbout = "";
@@ -43,7 +44,8 @@ export default class SimpleSync extends Plugin {
 
   override onload(): void {
     this.notes = new Notes(this.app);
-    this.addSettingTab(new SettingTab(this));
+    this.tab = new SettingTab(this);
+    this.addSettingTab(this.tab);
     this.addCommand({ id: "sync", name: "立即同步", callback: () => void this.sync(true) });
     // From the QR code that a connected device shows: obsidian://antist-simple-sync?code=...
     this.registerObsidianProtocolHandler("antist-simple-sync", ({ code }) => {
@@ -128,6 +130,7 @@ export default class SimpleSync extends Plugin {
     await this.starting; // one that began before there was a connection
     this.app.saveLocalStorage("antist-simple-sync-last", Date.now()); // from here on, silence would be noticed
     await this.start();
+    this.tab.update();
     return null;
   }
 
@@ -137,6 +140,7 @@ export default class SimpleSync extends Plugin {
     this.app.saveLocalStorage("antist-simple-sync-connected", null);
     this.app.saveLocalStorage("antist-simple-sync-last", null);
     this.show("还没连接");
+    this.tab.update();
   }
 
   /** Several things may ask for a start at the same moment; there must never be two engines. */
