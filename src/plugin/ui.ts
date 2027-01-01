@@ -43,7 +43,7 @@ function connectedRows(plugin: SimpleSync): Row[] {
       };
     },
   }, {
-    name: t.auto, desc: t.autoDesc, aliases: t.autoAliases,
+    name: t.auto, desc: t.autoDesc + (plugin.pulls ? t.pullDesc : ""), aliases: t.autoAliases,
     render: (row) => {
       row.addToggle((toggle) => toggle.setValue(plugin.auto).onChange((v) => (plugin.auto = v)));
     },

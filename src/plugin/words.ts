@@ -3,7 +3,6 @@
 const zh = {
   notConnected: "还没连接",
   syncing: "同步中…",
-  synced: "已同步",
   syncedAt: (time: string) => `已同步 ${time}`,
   trouble: "同步遇到问题",
   clickToSync: (status: string) => `${status}（点一下立即同步）`,
@@ -52,6 +51,7 @@ const zh = {
   syncNow: "立即同步",
   auto: "自动同步",
   autoDesc: "改完几秒后、打开时，以及每分钟各看一次。",
+  pullDesc: "想马上同步，就把笔记往下拉。",
   autoAliases: ["auto sync"],
   history: "找回旧内容",
   historyDesc: "被换掉的句子、删掉的笔记，都在这里。",
@@ -148,7 +148,6 @@ const count = (n: number, thing: string) => `${n} ${thing}${n === 1 ? "" : "s"}`
 const en: Words = {
   notConnected: "Not connected yet",
   syncing: "Syncing…",
-  synced: "Synced",
   syncedAt: (time) => `Synced at ${time}`,
   trouble: "Sync has a problem",
   clickToSync: (status) => `${status} (click to sync now)`,
@@ -193,6 +192,7 @@ const en: Words = {
   syncNow: "Sync now",
   auto: "Automatic sync",
   autoDesc: "A few seconds after each change, when Obsidian opens, and once a minute.",
+  pullDesc: " To sync at once, pull a note down.",
   autoAliases: ["auto sync"],
   history: "Bring back old content",
   historyDesc: "Replaced sentences and deleted notes are all kept here.",
@@ -282,7 +282,6 @@ const en: Words = {
 const ja: Words = {
   notConnected: "未接続",
   syncing: "同期中…",
-  synced: "同期しました",
   syncedAt: (time) => `同期済み ${time}`,
   trouble: "同期に問題があります",
   clickToSync: (status) => `${status}（クリックで今すぐ同期）`,
@@ -327,6 +326,7 @@ const ja: Words = {
   syncNow: "今すぐ同期",
   auto: "自動同期",
   autoDesc: "編集の数秒後、Obsidian を開いたとき、そして 1 分ごとに同期します。",
+  pullDesc: "すぐに同期したいときは、ノートを下に引っ張ってください。",
   autoAliases: ["auto sync"],
   history: "以前の内容を取り戻す",
   historyDesc: "置き換えられた文や削除したノートは、すべてここにあります。",

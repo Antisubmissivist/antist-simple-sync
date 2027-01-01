@@ -20,8 +20,11 @@ export async function attach(port) {
   if (!opened) return null;
   let id = 0;
   const waiting = new Map();
+  /** What to do when the window tells something by itself: name of the event, function. */
+  const on = new Map();
   ws.onmessage = ({ data }) => {
     const m = JSON.parse(data);
+    on.get(m.method)?.(m.params);
     waiting.get(m.id)?.(m);
     waiting.delete(m.id);
   };
@@ -41,7 +44,7 @@ export async function attach(port) {
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
     return r.result.value;
   };
-  return { send, run, close: () => ws.close(), port };
+  return { send, run, on, close: () => ws.close(), port };
 }
 
 export async function launch(name, port, root, { hide = true, language = "zh" } = {}) {

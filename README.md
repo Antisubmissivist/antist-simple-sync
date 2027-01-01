@@ -27,7 +27,9 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 ## Good to know
 
-- Syncing is automatic. The button in the left bar syncs at once. Press it as often as you like: the pauses between real syncs double from 2 to 60 seconds, unless there is something new.
+- Syncing is automatic. The round arrows sync at once: on a computer in the left bar, on a phone at the top right of every note. Press them as often as you like: the pauses between real syncs double from 2 to 60 seconds, unless there is something new.
+- On a phone the arrows also show how things stand: with a tick everything is synced, struck out something is wrong. Press them to read what it is.
+- On a phone, pulling a note down syncs too. The plugin changes Obsidian's setting "Pull-down command" for this once, and only if it still opens the command palette. Choose another command there and it stays that way. Switching the plugin off changes it back.
 - Phones do not let apps run in the background, so a phone syncs while Obsidian is open.
 - The settings folder (themes, plugins, hotkeys) is not synced, only notes and attachments up to 100 MB each.
 - Do not let two sync tools work on the same vault. Make a backup before you switch.
@@ -39,11 +41,15 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 在第一台设备的插件设置里点“连接到 Cloudflare”，设一个密码，再到自动打开的网页上登录并确认一次就行，要在一小时内完成。之后的设备扫二维码、输同一个密码。忘了密码，云端的笔记谁也打不开。主题、插件和设置不同步。手机只在 Obsidian 打开时同步。
 
+想马上同步，就点圆箭头：电脑上在左侧栏，手机上在每篇笔记的右上角。手机上箭头中间有对勾，表示已经同步；有斜杠，表示出了问题，点一下就能看到原因。在手机上把笔记往下拉也会同步；想让下拉做别的事，可以在 Obsidian 设置里改“下拉命令”。
+
 ## 日本語の説明
 
 パソコンとスマートフォンの Obsidian のノートを自動で同じ状態に保ちます。保存先は自分の Cloudflare アカウントです。ノートはデバイス上で暗号化してから送信するため、クラウド側では読めません。両方のデバイスで別の場所を編集した場合はひとつにまとめ、同じ文を編集した場合は後から編集したほうを残し、もう一方は履歴に入れます。競合コピーは作りません。
 
 1 台目では、プラグインの設定で「Cloudflare に接続」を押してパスワードを決め、自動で開くページでログインして一度確認するだけです（1 時間以内に完了してください）。2 台目からは QR コードを読み取り、同じパスワードを入力するだけです。パスワードを忘れると、クラウドのノートは誰にも開けません。テーマ、プラグイン、設定は同期しません。スマートフォンでは Obsidian を開いている間だけ同期します。
+
+すぐに同期したいときは丸い矢印を押します。パソコンでは左のバー、スマートフォンでは各ノートの右上にあります。スマートフォンでは、矢印の中にチェックがあれば同期済み、斜線があれば問題が起きています。押すと理由が表示されます。スマートフォンでは、ノートを下に引っ張っても同期します。別の動作にしたい場合は、Obsidian の設定の「プルダウンコマンド」で変更できます。
 
 ## For developers
 

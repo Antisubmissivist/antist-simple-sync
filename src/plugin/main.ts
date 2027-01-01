@@ -1,9 +1,10 @@
-import { debounce, getLanguage, Notice, Platform, Plugin, requestUrl, setIcon } from "obsidian";
+import { debounce, getLanguage, ItemView, Notice, Platform, Plugin, requestUrl, type View } from "obsidian";
 import { Cloud, CloudError, Offline, type Transport } from "../core/cloud.ts";
 import { createSetup, fromBase64, KeyChanged, newId, openVault, toBase64, unlock, WrongPassword } from "../core/crypto.ts";
 import { Engine, type Report } from "../core/engine.ts";
 import { MemoryLost, openState, type State } from "../core/state.ts";
 import { MESSAGE_SIZE, type Setup } from "../core/wire.ts";
+import { addPictures, SideButton, type State as Look, TabButton } from "./button.ts";
 import { type Claim, Cloudflare, NotMade, type Place, type Program } from "./cloudflare.ts";
 import { isNote, Notes } from "./notes.ts";
 import { Pace } from "./pace.ts";
@@ -13,10 +14,15 @@ import { wordsFor, type Words } from "./words.ts";
 /** Obsidian starts anew when its language is changed, and this with it. */
 export const t = wordsFor(getLanguage());
 
+/** What pulling a note down on a phone does: a setting of Obsidian's, and its value as long as nobody chose another. */
+const PULL = "mobilePullAction";
+const PULL_DEFAULT = "command-palette:open";
 const SECRET = "antist-simple-sync";
 const EVERY = 60_000;
 const DAY = 24 * 3600_000;
 /** So many times a note that has to wait is tried again after a few seconds, then once a minute. */
+/** So long after the last press, in milliseconds, nobody is playing with the button any more. */
+const RESTED = 1200;
 const QUICK_RETRIES = 3;
 /** Minutes, counted only while the app is awake, after which a sync without any progress is given up. */
 const STUCK = 6;
@@ -48,9 +54,16 @@ export default class SimpleSync extends Plugin {
   private notes!: Notes;
   private tab!: SettingTab;
   private bar: HTMLElement | null = null;
-  private button: HTMLElement | null = null;
-  private fine = true;
+  private ribbon: SideButton | null = null;
+  private readonly inTabs = new WeakMap<View, TabButton>();
+  /** Seen on the buttons with the next `show`. */
+  private look: Look = "off";
+  private turned = false;
   private said: Notice | null = null;
+  /** Runs until a press on a phone is answered. */
+  private saying = 0;
+  /** The answer comes at the end of the sync that is under way. */
+  private owed = false;
   private lastProblem = "";
   private askedAbout = "";
   private asking: DeletionModal | null = null;
@@ -61,11 +74,8 @@ export default class SimpleSync extends Plugin {
     this.notes = new Notes(this.app);
     this.tab = new SettingTab(this);
     this.addSettingTab(this.tab);
-    this.addCommand({ id: "sync", name: t.syncNow, callback: () => this.press() });
-    this.button = this.addRibbonIcon("refresh-cw", t.syncNow, () => {
-      this.spin();
-      this.press();
-    });
+    this.addCommand({ id: "sync", name: t.syncNow, icon: "refresh-cw", callback: () => this.press() });
+    this.ribbon = new SideButton(this.addRibbonIcon("refresh-cw", t.syncNow, () => this.press()));
     // From the QR code that a connected device shows: obsidian://antist-simple-sync?code=...
     this.registerObsidianProtocolHandler("antist-simple-sync", ({ code }) => {
       if (this.connected) new Notice(t.alreadyConnected);
@@ -76,12 +86,24 @@ export default class SimpleSync extends Plugin {
       this.bar.addClass("mod-clickable");
       this.registerDomEvent(this.bar, "click", () => this.press());
     }
+    if (Platform.isMobile) {
+      // Phones have no status bar and do not show the side bar's buttons.
+      addPictures();
+      const add = () => this.addToTabs();
+      this.registerEvent(this.app.workspace.on("layout-change", add));
+      this.registerEvent(this.app.workspace.on("active-leaf-change", add));
+      this.app.workspace.onLayoutReady(add);
+      this.register(() => this.tabButtons().forEach((b) => b.remove()));
+    }
     this.show(this.status);
     // Before this moment Obsidian does not know all files yet, and missing ones would look deleted.
     this.app.workspace.onLayoutReady(() => void this.start());
   }
 
   override onunload(): void {
+    this.pull(false);
+    this.hush();
+    this.owed = false;
     this.pace.stop();
     this.turn++;
     this.starting = null; // it may be the very thing that hangs
@@ -219,7 +241,7 @@ export default class SimpleSync extends Plugin {
     this.app.secretStorage.setSecret(SECRET, "");
     this.app.saveLocalStorage("antist-simple-sync-connected", null);
     this.app.saveLocalStorage("antist-simple-sync-last", null);
-    this.mark(true);
+    this.look = "off";
     this.show(t.notConnected);
     this.tab.update();
   }
@@ -264,6 +286,7 @@ export default class SimpleSync extends Plugin {
     this.state = state;
     const engine = new Engine(this.notes, new Cloud(this.transport(connection)), state, vault, connection.setup);
     this.engine = engine;
+    this.pull(true);
     // If this fails, for example because a file is locked, every sync tries it again first.
     await engine.recover().catch((e) => console.error("[antist-simple-sync]", e));
     if (engine === this.engine) await this.syncIfAuto();
@@ -344,16 +367,62 @@ export default class SimpleSync extends Plugin {
 
   /** Everything that a person can press in order to sync ends here. */
   press(): void {
-    if (!this.connected) new StartModal(this).open();
-    // A phone has no status bar, so a press that has to wait is answered with how things stand.
-    else if (!this.pace.press() && Platform.isMobile) this.say(this.status);
+    if (!this.connected) return new StartModal(this).open();
+    for (const b of [this.ribbon, ...this.tabButtons()]) b?.spin();
+    this.pace.press();
+    if (!Platform.isMobile) return;
+    // Every press is answered with how things stand, as there is no status bar. But messages lie over
+    // the button, so the answer waits until nobody presses it any more.
+    window.clearTimeout(this.saying);
+    this.saying = window.setTimeout(() => {
+      this.saying = 0;
+      if (this.engine?.isRunning === true) this.owed = true;
+      else this.say();
+    }, RESTED);
   }
 
-  /** One more turn for every press. They add up: the faster the presses, the faster it spins. */
-  private spin(): void {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    this.button?.querySelector("svg")?.animate(
-      { transform: ["rotate(0deg)", "rotate(360deg)"] }, { duration: 900, easing: "ease-out", composite: "add" });
+  /** Whether pulling a note down syncs. */
+  get pulls(): boolean {
+    return Platform.isMobile && this.config.getConfig?.(PULL) === this.command;
+  }
+  /**
+   * On phones pulling a note down opens the list of commands, unless another command was chosen in
+   * Obsidian's settings. It is changed to syncing only once, so whoever changes it back is left alone.
+   */
+  private pull(on: boolean): void {
+    if (on && Platform.isMobile && this.config.getConfig?.(PULL) === PULL_DEFAULT && this.app.loadLocalStorage("antist-simple-sync-pull") === null) {
+      this.config.setConfig?.(PULL, this.command);
+      this.app.saveLocalStorage("antist-simple-sync-pull", "yes");
+    } else if (!on && this.pulls) {
+      this.config.setConfig?.(PULL, PULL_DEFAULT);
+      this.app.saveLocalStorage("antist-simple-sync-pull", null);
+    }
+  }
+  private get command(): string {
+    return `${this.manifest.id}:sync`;
+  }
+  /** Not among the things that Obsidian promises to plugins, so it may be missing one day. */
+  private get config(): { getConfig?(key: string): unknown; setConfig?(key: string, value: string): void } {
+    return this.app.vault as object;
+  }
+
+  /** At the top of every tab, next to Obsidian's own buttons. */
+  private addToTabs(): void {
+    this.app.workspace.iterateRootLeaves(({ view }) => {
+      if (!(view instanceof ItemView) || this.inTabs.has(view)) return;
+      const button = new TabButton(view.addAction("refresh-cw", t.syncNow, () => this.press()));
+      this.inTabs.set(view, button);
+      button.show(this.look, t.clickToSync(this.status));
+      button.syncing(this.engine?.isRunning === true);
+    });
+  }
+  private tabButtons(): TabButton[] {
+    const found: TabButton[] = [];
+    this.app.workspace.iterateRootLeaves(({ view }) => {
+      const button = this.inTabs.get(view);
+      if (button) found.push(button);
+    });
+    return found;
   }
 
   async sync(byHand = false): Promise<void> {
@@ -364,6 +433,7 @@ export default class SimpleSync extends Plugin {
     }
     if (engine.isRunning) return;
     this.show(t.syncing);
+    for (const b of this.tabButtons()) b.syncing(true);
     try {
       const report = await engine.sync();
       if (engine !== this.engine) return;
@@ -381,6 +451,8 @@ export default class SimpleSync extends Plugin {
         if (await this.cloudflare.online()) return this.problem(t.cloudGone, true);
       }
       this.problem(explain(e), byHand || !(e instanceof Offline));
+    } finally {
+      for (const b of this.tabButtons()) b.syncing(false);
     }
   }
 
@@ -403,8 +475,9 @@ export default class SimpleSync extends Plugin {
     const { here, there } = report.held;
     if (here.length + there.length > 0) {
       this.lastProblem = "";
-      this.mark(true);
+      this.look = "off";
       this.show(t.needsAnswer(here.length + there.length));
+      this.hush(); // the window says it
       const question = JSON.stringify(report.held);
       const isNew = question !== this.askedAbout;
       // Pressing the button again and again must not pile up the same window.
@@ -423,41 +496,52 @@ export default class SimpleSync extends Plugin {
       return;
     }
     this.lastProblem = "";
-    this.mark(true);
+    this.look = "off";
     if (report.waiting.length > 0) {
       this.show(t.waiting(report.waiting.length));
-      if (byHand) this.say(this.status);
+      this.finished(byHand);
       return;
     }
+    this.look = "ok";
     this.show(t.syncedAt(stamp(Date.now()).slice(-5)));
-    if (byHand) this.say(t.synced);
+    // On a phone Obsidian draws each picture when it is needed for the first time, and until then the button
+    // is empty. So the arrows turn once by themselves before anybody plays with them.
+    if (!this.turned) for (const b of this.tabButtons()) b.spin();
+    this.turned = true;
+    this.finished(byHand);
+  }
+
+  private finished(byHand: boolean): void {
+    if (this.owed || (byHand && !Platform.isMobile)) this.say();
   }
 
   /** In place of the message before, so that many presses do not pile up messages. */
-  private say(text: string): void {
+  private say(): void {
+    this.hush();
+    this.owed = false;
     this.said?.hide();
-    this.said = new Notice(text);
+    this.said = new Notice(this.status, this.look === "bad" ? 10_000 : 4_000);
   }
 
-  /** The button in the side bar shows a struck-out sign as long as something is wrong. */
-  private mark(fine: boolean): void {
-    if (fine === this.fine || this.button === null) return;
-    this.fine = fine;
-    setIcon(this.button, fine ? "refresh-cw" : "refresh-cw-off");
+  private hush(): void {
+    window.clearTimeout(this.saying);
+    this.saying = 0;
   }
 
   /** The same problem is announced once, not every minute. It stays visible in the settings. */
   private problem(text: string, announce: boolean): void {
-    this.mark(false);
+    this.look = "bad";
     this.show(text);
-    if (announce && text !== this.lastProblem) new Notice(text, 10_000);
+    if (this.owed || (announce && text !== this.lastProblem && this.saying === 0)) this.say();
     this.lastProblem = text;
   }
 
   private show(text: string): void {
     this.status = text;
     this.bar?.setText(fitsBar(text) ? text : t.trouble);
-    for (const el of [this.bar, this.button]) el?.setAttribute("aria-label", t.clickToSync(text));
+    const label = t.clickToSync(text);
+    this.bar?.setAttribute("aria-label", label);
+    for (const b of [this.ribbon, ...this.tabButtons()]) b?.show(this.look, label);
     this.onStatus();
   }
 

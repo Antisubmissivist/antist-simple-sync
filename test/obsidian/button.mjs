@@ -12,7 +12,7 @@ const step = async (name, work) => {
 };
 const app = await launch("button", 9351, root);
 const press = (times, pause) => app.run(async (times, pause) => {
-  const button = window.app.plugins.plugins["antist-simple-sync"].button;
+  const button = window.app.plugins.plugins["antist-simple-sync"].ribbon.el;
   for (let i = 0; i < times; i++) {
     button.click();
     if (pause) await new Promise((ok) => setTimeout(ok, pause));
@@ -20,7 +20,7 @@ const press = (times, pause) => app.run(async (times, pause) => {
 }, times, pause);
 const look = () => app.run(() => {
   const p = window.app.plugins.plugins["antist-simple-sync"];
-  const button = p.button;
+  const button = p.ribbon.el;
   return {
     inBar: button.closest(".workspace-ribbon") !== null, seen: button.getBoundingClientRect().width > 0,
     label: button.getAttribute("aria-label"), icon: button.querySelector("svg")?.getAttribute("class"),
@@ -71,16 +71,24 @@ try {
   });
   await step("5,000 presses at once do no harm", async () => {
     const before = (await look()).syncs;
+    const began = Date.now();
     await press(5000);
+    const took = Date.now() - began;
     await sleep(3000);
-    const r = await look();
+    let r = await look();
+    for (let i = 0; i < 20 && r.label === t.clickToSync(t.syncing); i++) {
+      await sleep(500);
+      r = await look();
+    }
+    const calm = Date.now() - began;
     assert.ok(r.syncs - before <= 2, `${r.syncs - before} syncs`);
     assert.match(r.label, new RegExp(t.clickToSync(t.syncedAt("\\d\\d:\\d\\d"))));
+    return `pressed in ${took} ms, all done within ${calm} ms`;
   });
   await step("the struck-out sign exists", async () => {
-    await app.run(() => window.app.plugins.plugins["antist-simple-sync"].mark(false));
+    await app.run(() => { const p = window.app.plugins.plugins["antist-simple-sync"]; p.look = "bad"; p.show(p.status); });
     assert.match((await look()).icon, /refresh-cw-off/);
-    await app.run(() => window.app.plugins.plugins["antist-simple-sync"].mark(true));
+    await app.run(() => { const p = window.app.plugins.plugins["antist-simple-sync"]; p.look = "ok"; p.show(p.status); });
   });
 } finally {
   await quit(app);

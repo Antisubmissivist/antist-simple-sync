@@ -59,7 +59,7 @@ const prepare = (app) => app.run((port) => {
   window.open = (url, ...rest) => (/^https?:/.test(url) ? (window.pages.push(url), null) : open.call(window, url, ...rest));
 }, port);
 const connect = async () => {
-  await pc.run(() => window.app.plugins.plugins["antist-simple-sync"].button.click());
+  await pc.run(() => window.app.plugins.plugins["antist-simple-sync"].ribbon.el.click());
   await until("the first window", () => shown(pc, t.connectDevice));
   await press(pc, t.connectDevice, t.connect);
   await until("the form", () => shown(pc, t.toCloudflare));

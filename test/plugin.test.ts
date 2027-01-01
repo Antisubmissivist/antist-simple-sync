@@ -11,15 +11,18 @@ import { Device, World } from "./world.ts";
 const STANDIN = `
   export const notices = [];
   export class Notice { constructor(text) { notices.push(text); } hide() {} }
-  export const setIcon = (el, name) => { el.icon = name; };
+  export const setIcon = (el, name) => { el.icon = name; el.seen.push(name); };
+  export const addIcon = (name, lines) => { globalThis.pictures[name] = lines; };
+  export const getIcon = (name) => ({ innerHTML: "<" + name + ">" });
   export const Platform = { isDesktop: false, isMobile: true };
   export class Plugin {
-    constructor(app) { this.app = app; this.every = []; }
-    addSettingTab() {} addCommand() {} addRibbonIcon(icon, title, press) { return globalThis.ribbon = { icon, press, setAttribute(k, v) { this[k] = v; }, querySelector: () => null }; } registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler() {}
-    registerInterval(id) { clearInterval(id); }
+    manifest = { id: "antist-simple-sync" }; constructor(app) { this.app = app; this.every = []; }
+    addSettingTab() {} addCommand() {} addRibbonIcon(icon, title, press) { return globalThis.ribbon = globalThis.piece(icon, press); } registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler() {}
+    registerInterval(id) { clearInterval(id); } register(undo) { (this.undo ??= []).push(undo); }
   }
   export class PluginSettingTab { update() {} } export class Setting { constructor() { return globalThis.part; } } export class Modal { containerEl = { isConnected: false }; contentEl = new Proxy({}, { get: () => () => globalThis.part }); setTitle() {} open() { globalThis.opened = (globalThis.opened ?? 0) + 1; this.containerEl.isConnected = true; } close() { this.containerEl.isConnected = false; } }
-  export class TextFileView {} export class MarkdownView extends TextFileView {} export class TFile {} export class TFolder {}
+  export class ItemView { buttons = []; addAction(icon, title, press) { const el = globalThis.piece(icon, press); this.buttons.push(el); el.remove = () => this.buttons.splice(this.buttons.indexOf(el), 1); return el; } }
+  export class TextFileView extends ItemView {} export class MarkdownView extends TextFileView {} export class TFile {} export class TFolder {}
   export const normalizePath = (path) => path;
   export const getLanguage = () => "zh";
   export const debounce = () => () => { globalThis.soon = (globalThis.soon ?? 0) + 1; };
@@ -32,14 +35,24 @@ g.window = globalThis;
 g.document = {};
 /** Any piece of a window: whatever is called on it answers with itself. */
 g.part = new Proxy({}, { get: (_, k) => (k === "then" ? undefined : () => g.part) });
+g.pictures = {};
+/** What a button needs to be able to do. `turns` counts the animations, `seen` are its icons one after the other. */
+g.piece = (icon: string, press: () => void) => ({
+  icon, press, isConnected: true, turns: 0, seen: [] as string[],
+  setAttribute(k: string, v: string) { (this as any)[k] = v; },
+  toggleClass(name: string, on: boolean) { (this as any)[name] = on; },
+  querySelector() { return { animate: () => this.turns++ }; },
+});
 g.matchMedia = () => ({ matches: false });
 const { default: SimpleSync, explain } = (await import("../src/plugin/main.ts")) as any;
-const { notices } = (await import(url)) as { notices: string[] };
+const { notices, ItemView } = (await import(url)) as { notices: string[]; ItemView: new () => { buttons: any[] } };
 
 const DAY = 24 * 3600_000;
 const { setup, dataKey } = await createSetup("一样的密码123");
 
+let before: { onunload(): void } | undefined;
 async function plugin() {
+  before?.onunload(); // nothing of the last test may still be under way
   const w = new World();
   w.time = Date.now();
   w.server.handle("setup", { header: { setup }, blobs: [] });
@@ -52,14 +65,17 @@ async function plugin() {
   };
   const device = new Device(w, "phone");
   const stored = new Map<string, unknown>([["antist-simple-sync-connected", "yes"], ["antist-simple-sync-last", Date.now()]]);
+  const tabs: unknown[] = [];
+  const config: Record<string, string> = { mobilePullAction: "command-palette:open" };
   const p = new SimpleSync({
-    vault: { on: () => 0 }, workspace: { on: () => 0, onLayoutReady: () => {}, containerEl: { ownerDocument: {} } },
+    vault: { on: () => 0, getConfig: (k: string) => config[k], setConfig: (k: string, v: string) => (config[k] = v) }, workspace: { on: () => 0, onLayoutReady: () => {}, containerEl: { ownerDocument: {} }, iterateRootLeaves: (see: (leaf: object) => void) => tabs.forEach((view) => see({ view })) },
     secretStorage: { getSecret: () => JSON.stringify({ url: "http://x", token: "t", dataKey: toBase64(dataKey), setup }) },
     loadLocalStorage: (k: string) => stored.get(k) ?? null, saveLocalStorage: (k: string, v: unknown) => stored.set(k, v),
   });
   p.onload();
+  before = p;
   p.notes = device.local;
-  return { p, w, device, stored };
+  return { p, w, device, stored, tabs, config };
 }
 
 test("starts, syncs and says when", async () => {
@@ -223,6 +239,151 @@ test("a question about many deletions is open only once, however often the butto
   assert.equal(g.opened, 1, "not again by itself");
   p.done(report, true);
   assert.equal(g.opened, 2, "but again when asked for");
+});
+
+const PIC = "antist-simple-sync-";
+const pause = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+/** Waits until the arrows of a button stand still. */
+async function still({ seen }: { seen: string[] }): Promise<void> {
+  for (let before = -1; before !== seen.length; await pause(200)) before = seen.length;
+}
+
+test("on a phone every tab has one button, whose picture alone tells whether all is well", async () => {
+  const { p, tabs } = await plugin();
+  const first = new ItemView();
+  tabs.push(first, {});
+  p.addToTabs();
+  p.addToTabs();
+  assert.equal(first.buttons.length, 1, "only one, however often the layout changes");
+  assert.equal(first.buttons[0].icon, `${PIC}0`, "not synced yet");
+  await p.start();
+  assert.match(first.buttons[0].icon, /\d$/, "turns once by itself");
+  await still(first.buttons[0]);
+  assert.equal(first.buttons[0].icon, `${PIC}ok`);
+  assert.match(first.buttons[0]["aria-label"], /^已同步 \d\d:\d\d/);
+  const second = new ItemView();
+  tabs.push(second);
+  p.addToTabs();
+  assert.equal(second.buttons[0].icon, `${PIC}ok`, "a new tab knows it at once");
+
+  const { serve } = g;
+  g.serve = async () => { throw new Error("net::ERR_INTERNET_DISCONNECTED"); };
+  await p.sync();
+  for (const { buttons: [b] } of [first, second]) assert.deepEqual([b.icon, b["mod-warning"]], [`${PIC}bad`, true]);
+  g.serve = serve;
+  await p.sync();
+  for (const { buttons: [b] } of [first, second]) assert.deepEqual([b.icon, b["mod-warning"]], [`${PIC}ok`, false]);
+  const drawn = ["0", "1", "2", "3", "4", "5", "ok", "bad"].map((name) => g.pictures[PIC + name]);
+  assert.ok(drawn.every(Boolean));
+  assert.equal(new Set(drawn).size, 8, "eight different pictures");
+
+  p.undo.forEach((undo: () => void) => undo());
+  assert.equal(first.buttons.length + second.buttons.length, 0, "gone with the plugin");
+});
+
+test("on a phone a press turns the arrows once around, and many presses turn them longer but not forever", async () => {
+  const { p, tabs } = await plugin();
+  const tab = new ItemView();
+  tabs.push(tab);
+  p.addToTabs();
+  await p.start();
+  const [b] = tab.buttons;
+  await still(b);
+  b.seen.length = 0;
+  b.press();
+  assert.equal(b.icon, `${PIC}1`, "at once");
+  for (let i = 0; i < 100 && b.icon !== `${PIC}ok`; i++) await pause(50);
+  assert.deepEqual(b.seen, [..."123450123450"].map((i) => PIC + i).concat(`${PIC}ok`));
+  b.seen.length = 0;
+  notices.length = 0;
+  for (let i = 0; i < 100; i++) b.press();
+  await pause(3500);
+  assert.match(notices.join(), /^已同步 \d\d:\d\d$/, "one message when nobody presses any more");
+  assert.ok(b.seen.length > 20 && b.seen.length < 40, String(b.seen.length));
+  assert.equal(b.icon, `${PIC}ok`);
+
+  g.matchMedia = () => ({ matches: true });
+  b.seen.length = 0;
+  b.press();
+  await pause(120);
+  g.matchMedia = () => ({ matches: false });
+  assert.deepEqual(b.seen.filter((name: string) => name !== `${PIC}ok`), [], "still for people who want no motion");
+});
+
+test("pulling a note down syncs on a phone, unless the person decided otherwise", async () => {
+  const OURS = "antist-simple-sync:sync";
+  const LIST = "command-palette:open";
+  const { p, config } = await plugin();
+  assert.equal(config.mobilePullAction, LIST, "not before it is connected");
+  await p.start();
+  assert.deepEqual([config.mobilePullAction, p.pulls], [OURS, true]);
+  p.onunload();
+  assert.equal(config.mobilePullAction, LIST, "as before when the plugin is switched off");
+  await p.start();
+  assert.equal(config.mobilePullAction, OURS);
+  config.mobilePullAction = LIST; // by hand, in Obsidian's settings
+  p.onunload();
+  await p.start();
+  assert.deepEqual([config.mobilePullAction, p.pulls], [LIST, false], "what the person chose stays");
+  p.onunload();
+
+  const other = await plugin();
+  other.config.mobilePullAction = "daily-notes";
+  await other.p.start();
+  other.p.onunload();
+  assert.equal(other.config.mobilePullAction, "daily-notes");
+
+  const without = await plugin();
+  without.p.app.vault.getConfig = without.p.app.vault.setConfig = undefined;
+  await without.p.start();
+  assert.ok(without.p.engine, "works without that setting");
+});
+
+test("a long sync is seen on the phone: the arrows keep turning, and after a press the end is told", async () => {
+  const { p, tabs, device } = await plugin();
+  await p.start();
+  const tab = new ItemView();
+  tabs.push(tab);
+  p.addToTabs();
+  const { serve } = g;
+  let go = () => {};
+  const wait = new Promise<void>((ok) => (go = ok));
+  g.serve = async (o: object) => { await wait; return serve(o); };
+  device.put("n.md", "一");
+  const [button] = tab.buttons;
+  button.seen.length = 0;
+  const syncing = p.sync();
+  await pause(800);
+  assert.deepEqual(new Set(button.seen), new Set([`${PIC}ok`]), "not for a short one");
+  await pause(1700);
+  assert.ok(button.seen.length > 15, String(button.seen.length));
+  notices.length = 0;
+  const closed = new ItemView();
+  tabs.push(closed);
+  p.addToTabs();
+  await pause(1200);
+  const { buttons: [lost] } = closed;
+  assert.ok(lost.seen.length > 1, "a new tab turns as well");
+  tabs.pop();
+  lost.isConnected = false;
+  await pause(150);
+  const last = lost.seen.length;
+  await pause(300);
+  assert.equal(lost.seen.length, last, "a tab that was closed does not turn forever");
+  for (let i = 0; i < 20; i++) {
+    button.press();
+    await pause(50);
+  }
+  await pause(1300);
+  assert.deepEqual(notices, [], "a message would lie over the button, and the turning arrows tell enough");
+  go();
+  await syncing;
+  assert.match(notices.join(), /^已同步 \d\d:\d\d$/);
+  await pause(1500);
+  assert.equal(button.icon, `${PIC}ok`);
+  const { length } = button.seen;
+  await pause(200);
+  assert.equal(button.seen.length, length, "and then they stand still");
 });
 
 // -------------------------------------------------------------- a cloud of one's own
