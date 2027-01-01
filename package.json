@@ -1,10 +1,10 @@
 {
   "name": "antist-simple-sync",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test --test-force-exit test/words.test.ts test/merge.test.ts test/random.test.ts test/state.test.ts test/engine.test.ts test/regress.test.ts test/plugin.test.ts test/chaos.test.ts",
+    "test": "node --test --test-force-exit test/words.test.ts test/pace.test.ts test/merge.test.ts test/random.test.ts test/state.test.ts test/engine.test.ts test/regress.test.ts test/plugin.test.ts test/chaos.test.ts",
     "check": "tsc && tsc -p server",
     "build": "node esbuild.config.mjs",
     "lint": "eslint ."

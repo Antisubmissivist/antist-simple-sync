@@ -26,6 +26,7 @@ You need [Node.js](https://nodejs.org) once, on a computer.
 
 ## Good to know
 
+- Syncing is automatic. The button in the left bar syncs at once. Press it as often as you like: the pauses between real syncs double from 2 to 60 seconds, unless there is something new.
 - Phones do not let apps run in the background, so a phone syncs while Obsidian is open.
 - The settings folder (themes, plugins, hotkeys) is not synced, only notes and attachments up to 100 MB each.
 - Do not let two sync tools work on the same vault. Make a backup before you switch.

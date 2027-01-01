@@ -10,14 +10,15 @@ import { Device, World } from "./world.ts";
 
 const STANDIN = `
   export const notices = [];
-  export class Notice { constructor(text) { notices.push(text); } }
+  export class Notice { constructor(text) { notices.push(text); } hide() {} }
+  export const setIcon = (el, name) => { el.icon = name; };
   export const Platform = { isDesktop: false, isMobile: true };
   export class Plugin {
     constructor(app) { this.app = app; this.every = []; }
-    addSettingTab() {} addCommand() {} registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler() {}
+    addSettingTab() {} addCommand() {} addRibbonIcon(icon, title, press) { return globalThis.ribbon = { icon, press, setAttribute(k, v) { this[k] = v; }, querySelector: () => null }; } registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler() {}
     registerInterval(id) { clearInterval(id); }
   }
-  export class PluginSettingTab { update() {} } export class Setting {} export class Modal { setTitle() {} open() {} }
+  export class PluginSettingTab { update() {} } export class Setting { constructor() { return globalThis.part; } } export class Modal { containerEl = { isConnected: false }; contentEl = new Proxy({}, { get: () => () => globalThis.part }); setTitle() {} open() { globalThis.opened = (globalThis.opened ?? 0) + 1; this.containerEl.isConnected = true; } close() { this.containerEl.isConnected = false; } }
   export class TextFileView {} export class MarkdownView extends TextFileView {} export class TFile {} export class TFolder {}
   export const normalizePath = (path) => path;
   export const getLanguage = () => "zh";
@@ -29,6 +30,9 @@ registerHooks({ resolve: (name, context, next) => (name === "obsidian" ? { url, 
 const g = globalThis as any;
 g.window = globalThis;
 g.document = {};
+/** Any piece of a window: whatever is called on it answers with itself. */
+g.part = new Proxy({}, { get: (_, k) => (k === "then" ? undefined : () => g.part) });
+g.matchMedia = () => ({ matches: false });
 const { default: SimpleSync, explain } = (await import("../src/plugin/main.ts")) as any;
 const { notices } = (await import(url)) as { notices: string[] };
 
@@ -176,4 +180,47 @@ test("a note that has to wait is not retried every few seconds for ever", async 
 test("a full cloud is not announced as something that goes away by itself", () => {
   assert.doesNotMatch(explain(new CloudError(500, "database or disk is full: SQLITE_FULL")), /自动恢复/);
   assert.match(explain(new CloudError(500, "Exceeded allowed rows written in Durable Objects free tier.")), /自动恢复/);
+});
+
+test("the side bar button: pressed wildly, it asks the cloud only a few times", async () => {
+  const { p } = await plugin();
+  await p.start();
+  const { serve } = g;
+  let asked = 0;
+  g.serve = (o: unknown) => { asked++; return serve(o); };
+  notices.length = 0;
+  for (let i = 0; i < 500; i++) g.ribbon.press();
+  await new Promise((go) => setTimeout(go, 200));
+  assert.ok(asked >= 1 && asked <= 2, `${asked} questions`);
+  p.onunload();
+});
+
+test("the side bar button shows that something is wrong, and when it is over", async () => {
+  const { p } = await plugin();
+  await p.start();
+  assert.equal(g.ribbon.icon, "refresh-cw");
+  const { serve } = g;
+  g.serve = async () => { throw new Error("net::ERR_INTERNET_DISCONNECTED"); };
+  await p.sync();
+  assert.equal(g.ribbon.icon, "refresh-cw-off");
+  assert.match(g.ribbon["aria-label"], /连不上网/);
+  g.serve = serve;
+  await p.sync();
+  assert.equal(g.ribbon.icon, "refresh-cw");
+  assert.match(g.ribbon["aria-label"], /^已同步/);
+});
+
+test("a question about many deletions is open only once, however often the button is pressed", async () => {
+  const { p } = await plugin();
+  await p.start();
+  const held = { here: [], there: [{ path: "a.md" }, { path: "b.md" }] };
+  const report = { waiting: [], errors: [], held };
+  g.opened = 0;
+  for (let i = 0; i < 5; i++) p.done(report, true);
+  assert.equal(g.opened, 1);
+  p.asking.close();
+  p.done(report, false);
+  assert.equal(g.opened, 1, "not again by itself");
+  p.done(report, true);
+  assert.equal(g.opened, 2, "but again when asked for");
 });

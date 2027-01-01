@@ -1,10 +1,11 @@
-import { debounce, getLanguage, Notice, Platform, Plugin, requestUrl } from "obsidian";
+import { debounce, getLanguage, Notice, Platform, Plugin, requestUrl, setIcon } from "obsidian";
 import { Cloud, CloudError, Offline, type Transport } from "../core/cloud.ts";
 import { createSetup, fromBase64, KeyChanged, newId, openVault, toBase64, unlock, WrongPassword } from "../core/crypto.ts";
 import { Engine, type Report } from "../core/engine.ts";
 import { MemoryLost, openState, type State } from "../core/state.ts";
 import { MESSAGE_SIZE, type Setup } from "../core/wire.ts";
 import { isNote, Notes } from "./notes.ts";
+import { Pace } from "./pace.ts";
 import { ConnectModal, DeletionModal, SettingTab } from "./ui.ts";
 import { wordsFor, type Words } from "./words.ts";
 
@@ -42,15 +43,24 @@ export default class SimpleSync extends Plugin {
   private notes!: Notes;
   private tab!: SettingTab;
   private bar: HTMLElement | null = null;
+  private button: HTMLElement | null = null;
+  private fine = true;
+  private said: Notice | null = null;
   private lastProblem = "";
   private askedAbout = "";
+  private asking: DeletionModal | null = null;
   private readonly soon = debounce(() => void this.syncIfAuto(), AFTER_EDIT, true);
+  private readonly pace = new Pace(() => void this.sync(true));
 
   override onload(): void {
     this.notes = new Notes(this.app);
     this.tab = new SettingTab(this);
     this.addSettingTab(this.tab);
-    this.addCommand({ id: "sync", name: t.syncNow, callback: () => void this.sync(true) });
+    this.addCommand({ id: "sync", name: t.syncNow, callback: () => this.press() });
+    this.button = this.addRibbonIcon("refresh-cw", t.syncNow, () => {
+      this.spin();
+      this.press();
+    });
     // From the QR code that a connected device shows: obsidian://antist-simple-sync?code=...
     this.registerObsidianProtocolHandler("antist-simple-sync", ({ code }) => {
       if (this.connected) new Notice(t.alreadyConnected);
@@ -59,7 +69,7 @@ export default class SimpleSync extends Plugin {
     if (Platform.isDesktop) {
       this.bar = this.addStatusBarItem();
       this.bar.addClass("mod-clickable");
-      this.registerDomEvent(this.bar, "click", () => void this.sync(true));
+      this.registerDomEvent(this.bar, "click", () => this.press());
     }
     this.show(this.status);
     // Before this moment Obsidian does not know all files yet, and missing ones would look deleted.
@@ -67,6 +77,7 @@ export default class SimpleSync extends Plugin {
   }
 
   override onunload(): void {
+    this.pace.stop();
     this.turn++;
     this.starting = null; // it may be the very thing that hangs
     this.engine?.stop();
@@ -141,6 +152,7 @@ export default class SimpleSync extends Plugin {
     this.app.secretStorage.setSecret(SECRET, "");
     this.app.saveLocalStorage("antist-simple-sync-connected", null);
     this.app.saveLocalStorage("antist-simple-sync-last", null);
+    this.mark(true);
     this.show(t.notConnected);
     this.tab.update();
   }
@@ -196,7 +208,9 @@ export default class SimpleSync extends Plugin {
     this.watching = true;
     const { vault, workspace } = this.app;
     const changed = () => {
-      if (!this.engine?.isRunning) this.soon();
+      if (this.engine?.isRunning) return;
+      this.soon();
+      this.pace.reset();
     };
     this.registerEvent(vault.on("modify", changed));
     this.registerEvent(vault.on("create", changed));
@@ -260,11 +274,24 @@ export default class SimpleSync extends Plugin {
     if (this.auto) await this.sync();
   }
 
+  /** Everything that a person can press in order to sync ends here. */
+  press(): void {
+    if (!this.connected) new ConnectModal(this, "").open();
+    // A phone has no status bar, so a press that has to wait is answered with how things stand.
+    else if (!this.pace.press() && Platform.isMobile) this.say(this.status);
+  }
+
+  /** One more turn for every press. They add up: the faster the presses, the faster it spins. */
+  private spin(): void {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    this.button?.querySelector("svg")?.animate(
+      { transform: ["rotate(0deg)", "rotate(360deg)"] }, { duration: 900, easing: "ease-out", composite: "add" });
+  }
+
   async sync(byHand = false): Promise<void> {
     const { engine } = this;
     if (engine === null) {
       if (this.connected) await this.start();
-      else if (byHand) new Notice(t.connectFirst);
       return;
     }
     if (engine.isRunning) return;
@@ -300,9 +327,16 @@ export default class SimpleSync extends Plugin {
     const { here, there } = report.held;
     if (here.length + there.length > 0) {
       this.lastProblem = "";
+      this.mark(true);
       this.show(t.needsAnswer(here.length + there.length));
       const question = JSON.stringify(report.held);
-      if (byHand || question !== this.askedAbout) new DeletionModal(this, here, there).open();
+      const isNew = question !== this.askedAbout;
+      // Pressing the button again and again must not pile up the same window.
+      if (isNew || (byHand && !this.asking?.containerEl.isConnected)) {
+        this.asking?.close();
+        this.asking = new DeletionModal(this, here, there);
+        this.asking.open();
+      }
       this.askedAbout = question;
       return;
     }
@@ -313,17 +347,32 @@ export default class SimpleSync extends Plugin {
       return;
     }
     this.lastProblem = "";
+    this.mark(true);
     if (report.waiting.length > 0) {
       this.show(t.waiting(report.waiting.length));
-      if (byHand) new Notice(this.status);
+      if (byHand) this.say(this.status);
       return;
     }
     this.show(t.syncedAt(stamp(Date.now()).slice(-5)));
-    if (byHand) new Notice(t.synced);
+    if (byHand) this.say(t.synced);
+  }
+
+  /** In place of the message before, so that many presses do not pile up messages. */
+  private say(text: string): void {
+    this.said?.hide();
+    this.said = new Notice(text);
+  }
+
+  /** The button in the side bar shows a struck-out sign as long as something is wrong. */
+  private mark(fine: boolean): void {
+    if (fine === this.fine || this.button === null) return;
+    this.fine = fine;
+    setIcon(this.button, fine ? "refresh-cw" : "refresh-cw-off");
   }
 
   /** The same problem is announced once, not every minute. It stays visible in the settings. */
   private problem(text: string, announce: boolean): void {
+    this.mark(false);
     this.show(text);
     if (announce && text !== this.lastProblem) new Notice(text, 10_000);
     this.lastProblem = text;
@@ -332,7 +381,7 @@ export default class SimpleSync extends Plugin {
   private show(text: string): void {
     this.status = text;
     this.bar?.setText(fitsBar(text) ? text : t.trouble);
-    this.bar?.setAttribute("aria-label", t.clickToSync(text));
+    for (const el of [this.bar, this.button]) el?.setAttribute("aria-label", t.clickToSync(text));
     this.onStatus();
   }
 

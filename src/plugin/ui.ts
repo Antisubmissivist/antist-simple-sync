@@ -31,7 +31,7 @@ function connectedRows(plugin: SimpleSync): Row[] {
       };
       show();
       plugin.onStatus = show;
-      row.addButton((b) => b.setButtonText(t.syncNow).setCta().onClick(() => void plugin.sync(true)));
+      row.addButton((b) => b.setButtonText(t.syncNow).setCta().onClick(() => plugin.press()));
       return () => {
         if (plugin.onStatus === show) plugin.onStatus = () => {};
       };
