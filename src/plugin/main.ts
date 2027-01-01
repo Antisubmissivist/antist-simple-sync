@@ -4,9 +4,10 @@ import { createSetup, fromBase64, KeyChanged, newId, openVault, toBase64, unlock
 import { Engine, type Report } from "../core/engine.ts";
 import { MemoryLost, openState, type State } from "../core/state.ts";
 import { MESSAGE_SIZE, type Setup } from "../core/wire.ts";
+import { type Claim, Cloudflare, NotMade, type Place, type Program } from "./cloudflare.ts";
 import { isNote, Notes } from "./notes.ts";
 import { Pace } from "./pace.ts";
-import { ConnectModal, DeletionModal, SettingTab } from "./ui.ts";
+import { ClaimModal, ConnectModal, DeletionModal, SettingTab, StartModal } from "./ui.ts";
 import { wordsFor, type Words } from "./words.ts";
 
 /** Obsidian starts anew when its language is changed, and this with it. */
@@ -24,8 +25,12 @@ const AFTER_EDIT = 5_000;
 const TIMEOUT = 60_000;
 /** On top of that, for every message as large as they get: enough for a very slow phone connection. */
 const TIMEOUT_LARGE = 240_000;
+/** So long before Cloudflare deletes an unconfirmed cloud, the person is reminded. */
+const REMIND = 20 * 60_000;
 
-interface Connection { url: string; token: string; dataKey: string; setup: Setup }
+interface Connection extends Place { dataKey: string; setup: Setup }
+/** Filled in by the build, so that what runs in the cloud is always the program from the same version. */
+declare const PROGRAM: Program;
 /** Asked while connecting. A "no" stops before anything is changed. */
 export interface Questions {
   /** Only on the very first device, where the password is being chosen. */
@@ -99,10 +104,34 @@ export default class SimpleSync extends Plugin {
     if (on) void this.sync();
   }
 
-  /** What another device needs in order to join, besides the password. */
-  get code(): string {
+  /** All that another device needs in order to join, besides the password. Shown as a QR code. */
+  get link(): string {
     const { url, token } = this.connection()!;
-    return toBase64(new TextEncoder().encode(JSON.stringify({ url, token })));
+    return `obsidian://antist-simple-sync?code=${encodeURIComponent(toBase64(new TextEncoder().encode(JSON.stringify({ url, token }))))}`;
+  }
+
+  /** What is still to be confirmed at Cloudflare, or null. */
+  get claim(): Claim | null {
+    const claim = this.connection()?.claim;
+    return claim?.url ? claim : null;
+  }
+  /** The person says that it is done. Until the time is over, that is only believed. */
+  claimed(): void {
+    this.keepClaim({ url: "", by: this.connection()!.claim!.by });
+  }
+  private keepClaim(claim: Claim | undefined): void {
+    this.app.secretStorage.setSecret(SECRET, JSON.stringify({ ...this.connection()!, claim }));
+    this.tab.update();
+  }
+  private get claimIsOver(): boolean {
+    return (this.connection()?.claim?.by ?? Infinity) < Date.now();
+  }
+  private reminded = false;
+  private remind(): void {
+    const { claim } = this;
+    if (claim === null || this.reminded || this.claimIsOver || claim.by - Date.now() > REMIND) return;
+    this.reminded = true;
+    new ClaimModal(this, claim).open();
   }
 
   private connection(): Connection | null {
@@ -110,19 +139,52 @@ export default class SimpleSync extends Plugin {
     return text ? (JSON.parse(text) as Connection) : null;
   }
 
-  /** Null when connected, otherwise what to tell the person. */
-  async connect(code: string, password: string, ask: Questions): Promise<string | null> {
-    let url: string;
-    let token: string;
+  readonly cloudflare = new Cloudflare(async (method, url, body, key) => {
+    const reply = await inTime(TIMEOUT, requestUrl({
+      url, method, throw: false, ...(body && { contentType: body.type, body: body.data.buffer }),
+      ...(key !== undefined && { headers: { Authorization: `Bearer ${key}` } }),
+    }));
+    return { status: reply.status, text: reply.text };
+  });
+
+  /**
+   * Makes a cloud in an account of the person's own and connects to it. The person has accepted
+   * Cloudflare's terms before, and has to confirm at Cloudflare afterwards: see `claim`.
+   * Null when connected, otherwise what to tell the person.
+   */
+  async create(password: string): Promise<string | null> {
+    if (this.notes.inICloud) return t.inICloud;
+    if (password.length < 8) return t.passwordShort;
+    let place: Place;
     try {
-      ({ url, token } = JSON.parse(new TextDecoder().decode(fromBase64(code.trim()))) as Connection);
-      if (!/^https?:\/\//.test(url) || !token) throw new Error();
-    } catch {
-      return t.codeIncomplete;
+      place = await this.cloudflare.make(PROGRAM);
+    } catch (e) {
+      return e instanceof NotMade ? t.cloudNotMade(e.message) : explain(e);
     }
+    // Nothing has to wait until the new address answers: the first sync that gets through also
+    // takes the password setup along.
+    await this.begin(place, await createSetup(password));
+    window.open(place.claim!.url);
+    return null;
+  }
+
+  /** With what the link of another device contains. Null when connected, otherwise what to tell the person. */
+  async connect(code: string, password: string, ask: Questions): Promise<string | null> {
+    let place: Place;
+    try {
+      const { url, token } = JSON.parse(new TextDecoder().decode(fromBase64(code.trim()))) as Place;
+      if (!/^https?:\/\//.test(url) || !token) throw new Error();
+      place = { url, token };
+    } catch {
+      return t.linkIncomplete;
+    }
+    return this.join(place, password, ask);
+  }
+
+  private async join(place: Place, password: string, ask: Questions): Promise<string | null> {
     if (this.notes.inICloud) return t.inICloud;
     try {
-      const cloud = new Cloud(this.transport({ url, token }));
+      const cloud = new Cloud(this.transport(place));
       const { header } = await cloud.call("hello", { marks: [] });
       let { setup } = header;
       if (setup === null) {
@@ -134,17 +196,22 @@ export default class SimpleSync extends Plugin {
       const dataKey = await unlock(password, setup);
       const here = this.app.vault.getFiles().length;
       if (header.notes > 0 && here > 0 && !(await ask.join(header.notes, here))) return t.notJoined;
-      this.app.secretStorage.setSecret(SECRET, JSON.stringify({ url, token, dataKey: toBase64(dataKey), setup } satisfies Connection));
-      this.app.saveLocalStorage("antist-simple-sync-connected", "yes");
+      await this.begin(place, { setup, dataKey });
+      return null;
     } catch (e) {
       if (e instanceof WrongPassword) return t.passwordWrong;
       return explain(e);
     }
+  }
+
+  private async begin(place: Place, { setup, dataKey }: { setup: Setup; dataKey: Uint8Array }): Promise<void> {
+    this.app.secretStorage.setSecret(SECRET, JSON.stringify({ ...place, dataKey: toBase64(dataKey), setup } satisfies Connection));
+    this.app.saveLocalStorage("antist-simple-sync-connected", "yes");
+    this.reminded = false;
     await this.starting; // one that began before there was a connection
     this.app.saveLocalStorage("antist-simple-sync-last", Date.now()); // from here on, silence would be noticed
     await this.start();
     this.tab.update();
-    return null;
   }
 
   async disconnect(): Promise<void> {
@@ -244,6 +311,7 @@ export default class SimpleSync extends Plugin {
   /** Once a minute while the app is awake. */
   private async tick(): Promise<void> {
     this.warnIfLongAgo();
+    this.remind();
     const { engine } = this;
     if (engine?.isRunning || this.starting !== null) {
       const activity = engine?.activity ?? 0;
@@ -276,7 +344,7 @@ export default class SimpleSync extends Plugin {
 
   /** Everything that a person can press in order to sync ends here. */
   press(): void {
-    if (!this.connected) new ConnectModal(this, "").open();
+    if (!this.connected) new StartModal(this).open();
     // A phone has no status bar, so a press that has to wait is answered with how things stand.
     else if (!this.pace.press() && Platform.isMobile) this.say(this.status);
   }
@@ -300,10 +368,18 @@ export default class SimpleSync extends Plugin {
       const report = await engine.sync();
       if (engine !== this.engine) return;
       this.app.saveLocalStorage("antist-simple-sync-last", Date.now()); // single files may have had a problem
+      if (this.claimIsOver) this.keepClaim(undefined); // it still exists, so it was confirmed
       this.done(report, byHand);
     } catch (e) {
       if (engine !== this.engine) return;
       if (e instanceof MemoryLost && (await this.reloadOnce())) return;
+      const unreachable = e instanceof Offline || (e instanceof CloudError && (e.status === 404 || e.status >= 500));
+      if (unreachable && this.connection()?.claim !== undefined) {
+        // A new address takes some minutes to work, and each minute it is tried again.
+        if (!this.claimIsOver) return this.show(t.cloudWaking);
+        // Cloudflare takes an unconfirmed cloud away together with its address, which looks like being offline.
+        if (await this.cloudflare.online()) return this.problem(t.cloudGone, true);
+      }
       this.problem(explain(e), byHand || !(e instanceof Offline));
     }
   }
@@ -387,26 +463,29 @@ export default class SimpleSync extends Plugin {
 
   private transport({ url, token }: { url: string; token: string }): Transport {
     return async (op, body) => {
-      let timer = 0;
-      try {
-        const reply = await Promise.race([
-          requestUrl({
-            url: `${url}/v1/${op}`, method: "POST", body: body.buffer,
-            contentType: "application/octet-stream", headers: { Authorization: `Bearer ${token}` }, throw: false,
-          }),
-          new Promise<never>((_, reject) => {
-            const large = op === "get" ? 1 : body.length / MESSAGE_SIZE;
-            timer = window.setTimeout(() => reject(new Error("timeout")), TIMEOUT + TIMEOUT_LARGE * large);
-          }),
-        ]);
+      const large = op === "get" ? 1 : body.length / MESSAGE_SIZE;
+      return inTime(TIMEOUT + TIMEOUT_LARGE * large, requestUrl({
+        url: `${url}/v1/${op}`, method: "POST", body: body.buffer,
+        contentType: "application/octet-stream", headers: { Authorization: `Bearer ${token}` }, throw: false,
+      }).then((reply) => {
         const now = Object.entries(reply.headers).find(([k]) => k.toLowerCase() === "x-now")?.[1];
         return { status: reply.status, body: new Uint8Array(reply.arrayBuffer), now: now === undefined ? null : Number(now) };
-      } catch (e) {
-        throw new Offline(e instanceof Error ? e.message : String(e));
-      } finally {
-        window.clearTimeout(timer);
-      }
+      }));
     };
+  }
+}
+
+/** What a request answers. Whatever goes wrong on the way, or takes longer than `ms`, counts as being offline. */
+async function inTime<T>(ms: number, request: Promise<T>): Promise<T> {
+  let timer = 0;
+  try {
+    return await Promise.race([request, new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new Error("timeout")), ms);
+    })]);
+  } catch (e) {
+    throw new Offline(e instanceof Error ? e.message : String(e));
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
@@ -437,7 +516,8 @@ export function explain(e: unknown): string {
   if (e instanceof MemoryLost) return t.memoryLost;
   if (e instanceof KeyChanged) return t.keyChanged;
   if (e instanceof CloudError) {
-    if (e.status === 401) return t.codeWrong;
+    if (e.status === 401) return t.keyWrong;
+    if (e.status === 404) return t.cloudGone;
     if (/SQLITE_FULL|disk is full|allowed storage/i.test(e.message)) return t.cloudFull;
     // Cloudflare counts anew at midnight UTC.
     if (e.status === 429 || /1027|free tier|exceeded/i.test(e.message)) return t.quotaUsed(stamp(Math.ceil(Date.now() / DAY) * DAY));

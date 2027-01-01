@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { IDBFactory } from "fake-indexeddb";
-import { CloudError } from "../src/core/cloud.ts";
-import { createSetup, openVault, toBase64 } from "../src/core/crypto.ts";
+import { CloudError, Offline } from "../src/core/cloud.ts";
+import { createSetup, openVault, toBase64, unlock } from "../src/core/crypto.ts";
 import { pack, unpack } from "../src/core/wire.ts";
 import { Device, World } from "./world.ts";
 
@@ -223,4 +223,121 @@ test("a question about many deletions is open only once, however often the butto
   assert.equal(g.opened, 1, "not again by itself");
   p.done(report, true);
   assert.equal(g.opened, 2, "but again when asked for");
+});
+
+// -------------------------------------------------------------- a cloud of one's own
+
+const HOUR = 3600_000;
+const PAGE = "https://dash.cloudflare.com/claim-preview?claimToken=x";
+g.PROGRAM = { code: "the program" };
+
+/** Nothing connected yet, and an empty cloud wherever `make` is asked for one. */
+async function unconnected() {
+  const made = await plugin();
+  const { p } = made;
+  let secret = "";
+  p.app.secretStorage = { getSecret: () => secret, setSecret: (_: string, v: string) => (secret = v) };
+  p.app.vault.getFiles = () => [];
+  p.tab = { update() {} };
+  const pages: string[] = [];
+  g.open = (url: string) => pages.push(url);
+  const clouds = new Map<string, World>();
+  let internet = true;
+  let connects = true;
+  g.serve = async (o: { url: string; body: ArrayBuffer }) => {
+    if (!internet || (!connects && !o.url.endsWith("/ips"))) throw new Error("net::ERR_NAME_NOT_RESOLVED");
+    if (o.url.endsWith("/ips")) return { status: 200, text: "{}" };
+    const cloud = clouds.get(new URL(o.url).host);
+    if (!cloud) throw new Error("net::ERR_NAME_NOT_RESOLVED");
+    const { header, blobs } = cloud.server.handle(o.url.split("/").pop()!, unpack(new Uint8Array(o.body)));
+    return { status: 200, arrayBuffer: pack(header, blobs).buffer, headers: {} };
+  };
+  p.cloudflare.make = async (program: unknown) => {
+    assert.equal(program, g.PROGRAM);
+    const host = `cloud${clouds.size + 1}.example`;
+    clouds.set(host, new World());
+    return { url: `https://${host}`, token: "key", claim: { url: PAGE, by: Date.now() + HOUR } };
+  };
+  return { ...made, pages, clouds, secret: () => JSON.parse(secret || "null"), set: (v: object) => (secret = JSON.stringify(v)),
+    internet: (on: boolean) => (internet = on), reach: (on: boolean) => (connects = on) };
+}
+
+test("one button makes a cloud, connects to it and opens Cloudflare's page", async () => {
+  const { p, pages, device, clouds, secret } = await unconnected();
+  device.put("n.md", "一");
+  assert.match(await p.create("短"), /8/);
+  assert.equal(clouds.size, 0);
+  assert.equal(await p.create("一样的密码123"), null);
+  assert.deepEqual(pages, [PAGE]);
+  assert.match(p.status, /^已同步 /);
+  assert.equal(p.claim.url, PAGE);
+  assert.equal(secret().url, "https://cloud1.example");
+  const link = new URL(p.link);
+  assert.deepEqual(JSON.parse(Buffer.from(link.searchParams.get("code")!, "base64").toString()), { url: "https://cloud1.example", token: "key" }, "the other devices get nothing about the claim");
+});
+
+test("the new address does not work for some minutes: nothing waits for it, and the sync starts by itself", async () => {
+  const { p, clouds, reach, pages, device } = await unconnected();
+  device.put("n.md", "一");
+  reach(false);
+  assert.equal(await p.create("一样的密码123"), null);
+  assert.deepEqual(pages, [PAGE], "confirming does not have to wait");
+  assert.match(p.status, /还没生效/);
+  assert.deepEqual(notices, [], "nothing is wrong");
+  await p.tick();
+  assert.match(p.status, /还没生效/);
+  reach(true);
+  await p.tick();
+  assert.match(p.status, /^已同步 /);
+  assert.equal(clouds.size, 1);
+  // Another device gets in with the password, although the cloud was still empty when it was chosen.
+  const stored = clouds.get("cloud1.example")!.server.handle("hello", { header: { marks: [] }, blobs: [] }).header as { setup: typeof setup; notes: number };
+  assert.equal(stored.notes, 1);
+  await unlock("一样的密码123", stored.setup);
+  await assert.rejects(unlock("别的密码4567", stored.setup));
+});
+
+test("an unconfirmed cloud that Cloudflare took away is told apart from being offline, and a new one gets all notes", async () => {
+  const { p, clouds, secret, set, device, internet } = await unconnected();
+  device.put("n.md", "一");
+  await p.create("一样的密码123");
+  p.claimed();
+  assert.equal(p.claim, null);
+  assert.equal(secret().claim.url, "", "the address is as good as a key, so it is not kept");
+  set({ ...secret(), claim: { url: "", by: Date.now() - 1 } });
+  clouds.delete("cloud1.example");
+  internet(false);
+  await p.sync();
+  assert.equal(p.status, explain(new Offline()));
+  internet(true);
+  await p.sync();
+  assert.match(p.status, /^找不到云端了/);
+  await p.disconnect();
+  clouds.set("taken", new World());
+  assert.equal(await p.create("一样的密码123"), null);
+  assert.equal(device.text("n.md"), "一");
+  const last = [...clouds.values()].at(-1)!.server.handle("hello", { header: { marks: [] }, blobs: [] }).header as { notes: number };
+  assert.equal(last.notes, 1);
+});
+
+test("still there after the time is over: it was confirmed, and nothing is left to do", async () => {
+  const { p, secret, set } = await unconnected();
+  await p.create("一样的密码123");
+  await p.sync();
+  assert.ok(secret().claim, "not before");
+  set({ ...secret(), claim: { url: PAGE, by: Date.now() - 1 } });
+  await p.sync();
+  assert.equal(secret().claim, undefined);
+  assert.match(p.status, /^已同步 /);
+});
+
+test("reminds once, shortly before it is too late", async () => {
+  const { p, secret, set } = await unconnected();
+  await p.create("一样的密码123");
+  g.opened = 0;
+  await p.tick();
+  assert.equal(g.opened, 0);
+  set({ ...secret(), claim: { url: PAGE, by: Date.now() + 15 * 60_000 } });
+  for (let i = 0; i < 3; i++) await p.tick();
+  assert.equal(g.opened, 1);
 });

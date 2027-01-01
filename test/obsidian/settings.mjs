@@ -35,12 +35,18 @@ const rows = () => app.run(async () => {
     name: r.querySelector(".setting-item-name").textContent, desc: r.querySelector(".setting-item-description").textContent, button: r.querySelector("button")?.textContent ?? "",
   }));
 });
-/** Fills in the form, in the page or in the window that the QR code opens, and returns what it says afterwards. */
-const fill = (where, values) => app.run(async (where, values, t) => {
-  const place = () => (where === "page" ? window.app.setting.activeTab.containerEl : [...document.querySelectorAll(".modal")].at(-1));
+/** What opening the link from the QR code does. */
+const scan = (link) => app.run(async (link) => {
+  window.app.setting.close();
+  window.OBS_ACT({ action: "antist-simple-sync", code: link });
+  await new Promise((ok) => setTimeout(ok, 500));
+}, link);
+const closeTop = () => app.run(() => { [...document.querySelectorAll(".modal")].at(-1).querySelector(".modal-close-button, .modal-header-button").click(); });
+/** Fills in the form in the topmost window and returns what it says afterwards. */
+const fill = (values) => app.run(async (values, t) => {
   const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
   const type = (el, v) => { el.value = v; el.dispatchEvent(new el.ownerDocument.defaultView.Event("input", { bubbles: true })); };
-  const form = place();
+  const form = [...document.querySelectorAll(".modal")].at(-1);
   [...form.querySelectorAll("input")].forEach((el, i) => type(el, values[i]));
   const button = [...form.querySelectorAll("button")].find((b) => b.textContent === t.connect);
   button.click();
@@ -56,29 +62,33 @@ const fill = (where, values) => app.run(async (where, values, t) => {
   }
   await wait(1500);
   return button.isConnected ? button.closest(".setting-item").querySelector(".setting-item-description").textContent : "";
-}, where, values, { connect: t.connect, ok: t.ok });
+}, values, { connect: t.connect, ok: t.ok });
 
-const BEFORE = [t.code, t.password, t.connectDevice];
+const BEFORE = [t.toCloudflare, t.another];
 const AFTER = [t.sync, t.auto, t.history, t.invite, t.password];
 try {
   await step("before connecting, the search finds the rows by name, description and alias", async () => {
-    await finds(t.code, t.code);
-    await finds(t.passwordNew.slice(4, 16).trim(), t.password);
-    await finds("QR code", t.code);
+    await finds(t.toCloudflare, t.toCloudflare);
+    await finds(t.anotherDesc.slice(4, 16).trim(), t.another);
+    await finds("QR code", t.another);
     await finds("Antist", "Antist Simple Sync");
     await misses(t.history, t.history);
     assert.deepEqual((await rows()).map((r) => r.name), BEFORE);
   });
   await step("a problem is told next to the button, and the form keeps working", async () => {
+    await scan("broken");
+    assert.match(await fill([PASSWORD]), new RegExp(t.linkIncomplete));
+    await closeTop();
+    await scan(code(url, token));
+    assert.match(await fill(["short"]), /8/);
+    assert.equal(await fill([PASSWORD]), "");
     await rows();
-    assert.match(await fill("page", ["不是连接码", PASSWORD]), new RegExp(t.codeIncomplete));
-    assert.equal(await fill("page", [code(url, token), PASSWORD]), "");
   });
   await step("after connecting, page and search change by themselves", async () => {
     const names = await app.run(() => [...window.app.setting.activeTab.containerEl.querySelectorAll(".setting-item-name")].map((e) => e.textContent));
     assert.deepEqual(names, AFTER);
     for (const [text, name] of [[t.auto, t.auto], [t.historyAliases[0], t.history], ["iPhone", t.invite], ["password", t.password], [t.syncNow, t.sync]]) await finds(text, name);
-    await misses(t.connectDevice, t.connectDevice);
+    await misses(t.toCloudflare, t.toCloudflare);
   });
   await step("the status on the page follows a sync, and the switch works", async () => {
     await rows();
@@ -105,7 +115,7 @@ try {
     await quit(app);
     app = await launch(`settings-${language}`, PORT, root, { language });
     await finds(t.invite, t.invite);
-    await misses(t.connectDevice, t.connectDevice);
+    await misses(t.toCloudflare, t.toCloudflare);
   });
   await step("choosing a result opens the page at that row", async () => {
     await search(t.historyAliases[0]);
@@ -126,13 +136,9 @@ try {
     }, t.leave);
     assert.deepEqual((await rows()).map((r) => r.name), BEFORE);
     await misses(t.invite, t.invite);
-    await app.run(async (link) => {
-      window.app.setting.close();
-      window.OBS_ACT({ action: "antist-simple-sync", code: link }); // what opening the link from the QR code does
-      await new Promise((ok) => setTimeout(ok, 500));
-    }, code(url, token));
-    assert.match(await fill("window", ["错的密码错的密码"]), new RegExp(t.passwordWrong));
-    assert.equal(await fill("window", [PASSWORD]), "");
+    await scan(code(url, token));
+    assert.match(await fill(["错的密码错的密码"]), new RegExp(t.passwordWrong));
+    assert.equal(await fill([PASSWORD]), "");
     assert.deepEqual((await rows()).map((r) => r.name), AFTER);
   });
 } finally {

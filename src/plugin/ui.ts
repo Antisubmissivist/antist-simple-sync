@@ -2,6 +2,7 @@ import { type App, Modal, Notice, PluginSettingTab, Setting, type SettingDefinit
 import qrcode from "qrcode-generator";
 import type { Held, OldVersion } from "../core/engine.ts";
 import { isText } from "../core/resolve.ts";
+import { type Claim, PRIVACY, TERMS } from "./cloudflare.ts";
 import type SimpleSync from "./main.ts";
 import { explain, stamp, t } from "./main.ts";
 
@@ -18,12 +19,17 @@ export class SettingTab extends PluginSettingTab {
 
   /** Asked again on `update()`, which the plugin calls when it was connected or disconnected. */
   override getSettingDefinitions(): Row[] {
-    return this.plugin.connected ? connectedRows(this.plugin) : connectRows(this.plugin, "", () => {});
+    return this.plugin.connected ? connectedRows(this.plugin) : startRows(this.plugin, () => {});
   }
 }
 
 function connectedRows(plugin: SimpleSync): Row[] {
-  return [{
+  const { claim } = plugin;
+  const unconfirmed: Row[] = claim === null ? [] : [{
+    name: t.claimTitle, desc: t.claimText(stamp(claim.by).slice(-5)),
+    render: (row) => claimButtons(row, plugin, claim, () => {}),
+  }];
+  return [...unconfirmed, {
     name: t.sync, aliases: t.syncAliases,
     render: (row) => {
       const show = () => {
@@ -59,58 +65,111 @@ function connectedRows(plugin: SimpleSync): Row[] {
   }];
 }
 
-/** With a code from a QR code only the password is left to fill in. */
-function connectRows(plugin: SimpleSync, given: string, connected: () => void): Row[] {
-  let code = given;
-  let password = "";
-  const rows: Row[] = [{
-    name: t.password, desc: t.passwordNew, aliases: t.passwordNewAliases,
+/** As long as nothing is connected: one button, and how to join if there is a cloud already. */
+function startRows(plugin: SimpleSync, chosen: () => void): Row[] {
+  return [{
+    name: t.toCloudflare, desc: t.toCloudflareDesc, aliases: t.connectAliases,
     render: (row) => {
-      row.addText((input) => {
-        input.inputEl.type = "password";
-        input.setValue(password).onChange((v) => (password = v));
-      });
-    },
-  }, {
-    name: t.connectDevice, aliases: t.connectAliases,
-    render: (row) => {
-      row.addButton((b) => b.setButtonText(t.connect).setCta().onClick(async () => {
-        b.setDisabled(true).setButtonText(t.connecting);
-        row.setDesc("");
-        const problem = await plugin.connect(code, password, {
-          sameAgain: () => askAgain(plugin.app, password),
-          join: (cloud, here) => askJoin(plugin.app, cloud, here),
-        });
-        if (problem === null) return connected();
-        row.setDesc(problem);
-        row.descEl.addClass("mod-warning");
-        b.setDisabled(false).setButtonText(t.connect);
+      row.addButton((b) => b.setButtonText(t.connect).setCta().onClick(() => {
+        chosen();
+        new CreateModal(plugin).open();
       }));
     },
-  }];
-  if (given === "") {
-    rows.unshift({
-      name: t.code, desc: t.codeDesc, aliases: t.codeAliases,
-      render: (row) => {
-        row.addText((input) => input.setPlaceholder(t.pasteCode).setValue(code).onChange((v) => (code = v)));
-      },
-    });
-  }
-  return rows;
+  }, { name: t.another, desc: t.anotherDesc, aliases: t.inviteAliases, render: () => {} }];
 }
 
-/** Opened by scanning the QR code. */
+/** Opened by the buttons for syncing while nothing is connected. */
+export class StartModal extends Modal {
+  constructor(plugin: SimpleSync) {
+    super(plugin.app);
+    this.setTitle(t.connectDevice);
+    for (const { name, desc, render } of startRows(plugin, () => this.close())) render(new Setting(this.contentEl).setName(name).setDesc(desc ?? ""));
+  }
+}
+
+/** The button at the end of a form: runs `work` and shows what it has to say. Null means that all went well. */
+function submit(parent: HTMLElement, text: string, busy: string, work: () => Promise<string | null>): void {
+  const row = new Setting(parent);
+  row.addButton((b) => b.setButtonText(text).setCta().onClick(async () => {
+    b.setDisabled(true).setButtonText(busy);
+    row.setDesc("");
+    const problem = await work();
+    if (problem === null) return;
+    row.setDesc(problem);
+    row.descEl.addClass("mod-warning");
+    b.setDisabled(false).setButtonText(text);
+  }));
+}
+
+function passwordRow(parent: HTMLElement, name: string, desc: string, changed: (text: string) => void): void {
+  new Setting(parent).setName(name).setDesc(desc).addText((input) => {
+    input.inputEl.type = "password";
+    input.onChange(changed);
+  });
+}
+
+/** The very first device: a password and one button, then one confirmation in the browser. */
+class CreateModal extends Modal {
+  constructor(plugin: SimpleSync) {
+    super(plugin.app);
+    this.setTitle(t.toCloudflare);
+    let password = "";
+    let again = "";
+    passwordRow(this.contentEl, t.password, t.passwordNew, (v) => (password = v));
+    passwordRow(this.contentEl, t.passwordAgain, "", (v) => (again = v));
+    this.contentEl.createEl("p", { text: t.terms });
+    const links = this.contentEl.createEl("p");
+    links.createEl("a", { text: t.termsLink, href: TERMS });
+    links.appendText(" · ");
+    links.createEl("a", { text: t.privacyLink, href: PRIVACY });
+    submit(this.contentEl, t.agree, t.making, async () => {
+      if (password !== again) return t.passwordsDiffer;
+      const problem = await plugin.create(password);
+      if (problem === null) {
+        this.close();
+        if (plugin.claim !== null) new ClaimModal(plugin, plugin.claim).open();
+      }
+      return problem;
+    });
+  }
+}
+
+/** What is left to do for the person. Comes again shortly before it is too late. */
+export class ClaimModal extends Modal {
+  constructor(plugin: SimpleSync, claim: Claim) {
+    super(plugin.app);
+    this.setTitle(t.claimTitle);
+    this.contentEl.createEl("p", { text: t.claimText(stamp(claim.by).slice(-5)) });
+    claimButtons(new Setting(this.contentEl), plugin, claim, () => this.close());
+  }
+}
+
+function claimButtons(row: Setting, plugin: SimpleSync, claim: Claim, done: () => void): void {
+  row.addButton((b) => b.setButtonText(t.openCloudflare).setCta().onClick(() => window.open(claim.url)));
+  row.addButton((b) => b.setButtonText(t.claimed).onClick(() => {
+    plugin.claimed();
+    done();
+  }));
+}
+
+/** Opened by the QR code or the link of another device. Only the password is left to fill in. */
 export class ConnectModal extends Modal {
   constructor(plugin: SimpleSync, code: string) {
     super(plugin.app);
     this.setTitle(t.connectDevice);
-    const connected = () => {
-      this.close();
-      new Notice(t.connected);
-    };
-    for (const { name, desc, render } of connectRows(plugin, code, connected)) {
-      render(new Setting(this.contentEl).setName(name).setDesc(desc ?? ""));
-    }
+    let password = "";
+    passwordRow(this.contentEl, t.password, t.passwordNew, (v) => (password = v));
+    submit(this.contentEl, t.connect, t.connecting, async () => {
+      const problem = await plugin.connect(code, password, {
+        sameAgain: () => askAgain(plugin.app, password),
+        join: (cloud, here) => askJoin(plugin.app, cloud, here),
+      });
+      if (problem === null) {
+        this.close();
+        new Notice(t.connected);
+      }
+      return problem;
+    });
   }
 }
 
@@ -120,7 +179,7 @@ class InviteModal extends Modal {
     this.setTitle(t.invite);
     this.contentEl.createEl("p", { text: t.inviteHow });
     const qr = qrcode(0, "M");
-    qr.addData(`obsidian://antist-simple-sync?code=${encodeURIComponent(plugin.code)}`);
+    qr.addData(plugin.link);
     qr.make();
     const size = qr.getModuleCount();
     const box = this.contentEl.createEl("canvas", { attr: { style: "display: block; margin: 0 auto; width: 260px; max-width: 100%; image-rendering: pixelated;" } });
@@ -132,8 +191,8 @@ class InviteModal extends Modal {
     pen.fillStyle = "#000";
     for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (qr.isDark(y, x)) pen.fillRect(x + margin, y + margin, 1, 1);
     this.contentEl.createEl("p", { text: t.inviteByHand });
-    new Setting(this.contentEl).addButton((b) => b.setButtonText(t.copyCode).onClick(async () => {
-      await navigator.clipboard.writeText(plugin.code);
+    new Setting(this.contentEl).addButton((b) => b.setButtonText(t.copyLink).onClick(async () => {
+      await navigator.clipboard.writeText(plugin.link);
       new Notice(t.copied);
     }));
   }

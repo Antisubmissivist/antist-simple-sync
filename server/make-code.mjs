@@ -1,4 +1,4 @@
-// Makes the access token for your own server and the connection code for your devices.
+// Makes the access token for your own server and the link for your devices.
 // Usage: node server/make-code.mjs https://antist-simple-sync.<your name>.workers.dev
 import { randomBytes } from "node:crypto";
 
@@ -9,5 +9,6 @@ if (!url?.startsWith("https://")) {
 }
 const token = randomBytes(32).toString("base64url");
 console.log(`Access token, to paste when "wrangler secret put ACCESS_TOKEN" asks for it:\n\n${token}\n`);
-console.log(`Connection code, to paste into the plugin's settings:\n\n${Buffer.from(JSON.stringify({ url, token })).toString("base64")}\n`);
+const code = Buffer.from(JSON.stringify({ url, token })).toString("base64");
+console.log(`Link, to open on your first device once the plugin is installed:\n\nobsidian://antist-simple-sync?code=${encodeURIComponent(code)}\n`);
 console.log("Both work like a key to your storage. Keep them to yourself.");
