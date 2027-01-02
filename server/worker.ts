@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { type Message, pack, unpack } from "../src/core/wire.ts";
 import { type Sql, Store } from "./store.ts";
 
+/** Besides `ACCESS_TOKEN`, every device that joined by signing in has a key of its own, `ACCESS_TOKEN_...`. */
 interface Env { VAULT: DurableObjectNamespace<VaultObject>; ACCESS_TOKEN: string }
 
 export default {
@@ -9,7 +10,7 @@ export default {
     const url = new URL(request.url);
     const op = /^\/v1\/(\w+)$/.exec(url.pathname)?.[1];
     if (op === undefined || request.method !== "POST") return new Response("not found", { status: 404 });
-    if (!(await allowed(request.headers.get("authorization") ?? "", env.ACCESS_TOKEN))) {
+    if (!(await allowed(request.headers.get("authorization") ?? "", env))) {
       return new Response("not allowed", { status: 401 });
     }
     try {
@@ -23,10 +24,15 @@ export default {
   },
 };
 
-async function allowed(header: string, token: string | undefined): Promise<boolean> {
-  if (!token) return false;
+async function allowed(header: string, env: Env): Promise<boolean> {
   const digest = (s: string) => crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-  return crypto.subtle.timingSafeEqual(await digest(header), await digest(`Bearer ${token}`));
+  const given = await digest(header);
+  let isKnown = false;
+  for (const [name, token] of Object.entries(env) as [string, unknown][]) {
+    if (!/^ACCESS_TOKEN(_|$)/.test(name) || typeof token !== "string" || token === "") continue;
+    if (crypto.subtle.timingSafeEqual(given, await digest(`Bearer ${token}`))) isKnown = true;
+  }
+  return isKnown;
 }
 
 export class VaultObject extends DurableObject<Env> {

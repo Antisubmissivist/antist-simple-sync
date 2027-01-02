@@ -1,108 +1,150 @@
-// Setting up a cloud of one's own, against a stand-in for Cloudflare.
+// Signing in and the vaults in the account, against a stand-in for Cloudflare.
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
 import test from "node:test";
-import { type Ask, Cloudflare, NotMade, type Program, solve } from "../src/plugin/cloudflare.ts";
+import { type Binding, StandIn } from "./account.ts";
+import { Cloudflare, type Kept, type Program, Refused, type Session } from "../src/plugin/cloudflare.ts";
 
-(globalThis as any).window = globalThis;
-
-/** As printed in Cloudflare's documentation. */
-function documented(seed: string, k: number, g: number): string {
-  const sha = (b: Uint8Array) => createHash("sha256").update(b).digest();
-  let hash = sha(Buffer.from(seed, "base64url"));
-  const all = [hash];
-  for (let i = 0; i < k; i++) {
-    for (let j = 0; j < g; j++) hash = sha(hash);
-    all.push(hash);
-  }
-  return Buffer.concat(all).toString("base64");
+const program = (version = "2"): Program => ({
+  code: `export default ${version}; // 中文`, compatibility_date: "2026-12-01", migrations: { new_tag: "v1", steps: [{ new_sqlite_classes: ["VaultObject"] }] },
+  bindings: [{ type: "durable_object_namespace", name: "VAULT" }, { type: "plain_text", name: "VERSION", text: version }],
+});
+async function signedIn(...names: string[]) {
+  const cf = new StandIn(...names);
+  const cloudflare = new Cloudflare(cf.ask);
+  const login = await cloudflare.begin();
+  return { cf, cloudflare, session: await cloudflare.finish(login, cf.agree(login.url).code) };
 }
-const program: Program = { code: "export default {}; // 中文", compatibility_date: "2026-12-01", bindings: [{ name: "VAULT" }], migrations: { new_tag: "v1" } };
+const secrets = (cf: StandIn, { url }: { url: string }) => cf.at(new URL(url).host)!.keys;
+/** As versions up to 1.5.0 left it: one key, no name, no number. */
+function addOld(cf: StandIn, account: string, script = "antist-simple-sync") {
+  const bindings: Binding[] = [{ type: "durable_object_namespace", name: "VAULT" }, { type: "secret_text", name: "ACCESS_TOKEN", text: "old key" }];
+  cf.owned(account).workers.set(script, { created: Date.parse("2027-01-01T00:01:09Z"), code: "old", bindings, classes: ["VaultObject"] });
+}
 
-function standIn(change: Record<string, { status: number; text: string }> = {}) {
-  const seed = randomBytes(32).toString("base64url");
-  const asked: { what: string; type?: string; text: string; key?: string }[] = [];
-  const ok = (result: object) => ({ status: 200, text: JSON.stringify({ success: true, result }) });
-  const ask: Ask = async (method, url, body, key) => {
-    const what = `${method} ${url.replace("https://api.cloudflare.com/client/v4", "")}`;
-    asked.push({ what, type: body?.type, text: new TextDecoder().decode(body?.data), key });
-    if (change[what]) return change[what];
-    switch (what) {
-      case "POST /provisioning/previews/challenge": return ok({ challengeToken: "c", seed, k: 5, g: 7, s: 16 });
-      case "POST /provisioning/previews": {
-        const { solution, challengeToken } = JSON.parse(asked.at(-1)!.text);
-        if (challengeToken !== "c" || solution.checkpoints !== documented(seed, 5, 7)) return { status: 400, text: "{}" };
-        return ok({ account: { id: "acc", apiToken: "secret" }, claim: { url: "https://dash.cloudflare.com/claim-preview?claimToken=x", expiresAt: "2027-01-01T12:00:00Z" } });
-      }
-      case "PUT /accounts/acc/workers/scripts/antist-simple-sync": return ok({ id: "x" });
-      case "POST /accounts/acc/workers/scripts/antist-simple-sync/subdomain": return ok({ enabled: true });
-      case "GET /accounts/acc/workers/subdomain": return ok({ subdomain: "quiet-sea" });
-      default: throw new Error(`unexpected: ${what}`);
-    }
+test("signing in: every time with new secrets, of which only the harmless halves are in the address", async () => {
+  const cf = new StandIn("Home");
+  const cloudflare = new Cloudflare(cf.ask);
+  const [a, b] = [await cloudflare.begin(), await cloudflare.begin()];
+  assert.notEqual(a.state, b.state);
+  assert.notEqual(a.verifier, b.verifier);
+  assert.ok(a.verifier.length >= 43 && a.verifier.length <= 128 && !a.url.includes(a.verifier));
+  assert.ok(a.url.startsWith("https://dash.cloudflare.com/oauth2/auth?"));
+  const { code } = cf.agree(a.url);
+  await assert.rejects(cloudflare.finish(b, code), /400 invalid_grant/, "a stolen code is worth nothing on another device");
+  const session = await cloudflare.finish(a, cf.agree(a.url).code);
+  assert.equal(cf.keys.size, 1);
+  await session.end();
+  assert.equal(cf.keys.size, 0, "given back");
+  await assert.rejects(session.list(), (e) => e instanceof Refused && e.isSignedOut);
+});
+
+test("an empty account, then two vaults in it: both are found with their names", async () => {
+  const { cf, session } = await signedIn("Home");
+  assert.deepEqual((await session.list()).vaults, []);
+  const [account] = (await session.list()).accounts;
+  const places = [];
+  for (const name of ["读书 & “笔记”", "Work"]) places.push(await session.add(account!, name, program()));
+  const { vaults } = await session.list();
+  assert.deepEqual(vaults.map((v) => [v.name, v.url, v.version]), [["读书 & “笔记”", places[0]!.url, 2], ["Work", places[1]!.url, 2]]);
+  assert.match(places[0]!.url, /^https:\/\/antist-simple-sync-[0-9a-f]{8}\.home\.workers\.dev$/);
+  for (const p of places) assert.deepEqual(secrets(cf, p), [p.token]);
+  for (const p of places) assert.match(p.token, /^[\w-]{43}$/, "all 32 bytes of it");
+  assert.notEqual(places[0]!.token, places[1]!.token);
+  assert.equal(cf.at(new URL(places[0]!.url).host)!.worker.code, program().code);
+});
+
+test("an account that never had a Worker gets an address first", async () => {
+  const { cf, session } = await signedIn("New");
+  cf.owned("New").subdomain = null;
+  const { accounts, vaults } = await session.list();
+  assert.deepEqual(vaults, []);
+  assert.match((await session.add(accounts[0]!, "a", program())).url, /^https:\/\/antist-simple-sync-\w+\.notes-[0-9a-f]{10}\.workers\.dev$/);
+});
+
+test("nothing else in the account is shown, and it is never touched", async () => {
+  const { cf, session } = await signedIn("Home");
+  const { workers } = cf.owned("Home");
+  const others: [string, string[]][] = [["blog", []], ["antist-simple-sync-website", ["VaultObject"]], ["antist-simple-sync-deadbeef", ["Other"]], ["my-antist-simple-sync", ["VaultObject"]]];
+  for (const [id, classes] of others) workers.set(id, { created: 1, code: id, bindings: [], classes });
+  addOld(cf, "Home");
+  const { vaults } = await session.list();
+  assert.deepEqual(vaults.map((v) => v.script), ["antist-simple-sync"]);
+  await session.enter(vaults[0]!, program(), "Notes");
+  await session.remove(vaults[0]!);
+  assert.deepEqual([...workers].map(([id, w]) => [id, w.code]), others.map(([id]) => [id, id]));
+});
+
+test("the cloud of an older version: gets the new program and a name, and its first key keeps working", async () => {
+  const { cf, session } = await signedIn("Home", "Quiet Otter");
+  addOld(cf, "Quiet Otter");
+  const [kept] = (await session.list()).vaults as [Kept];
+  assert.deepEqual([kept.account.name, kept.name, kept.version], ["Quiet Otter", null, 1]);
+  const place = await session.enter(kept, program(), "Notes");
+  assert.equal(place.url, kept.url);
+  assert.deepEqual(new Set(secrets(cf, kept)), new Set(["old key", place.token]));
+  assert.equal(cf.at(new URL(kept.url).host)!.worker.code, program().code);
+  const [now] = (await session.list()).vaults as [Kept];
+  assert.deepEqual([now.name, now.version, now.created], ["Notes", 2, kept.created]);
+  // The next device only adds its key.
+  const before = cf.asked.length;
+  const third = await session.enter(now, program(), "Something else");
+  assert.deepEqual(new Set(secrets(cf, kept)), new Set(["old key", place.token, third.token]));
+  assert.ok(!cf.asked.slice(before).some((a) => /^PUT .*antist-simple-sync$/.test(a)));
+  assert.equal((await session.list()).vaults[0]!.name, "Notes");
+});
+
+test("a newer program in the cloud is never replaced by an older one", async () => {
+  const { cf, session } = await signedIn("Home");
+  const [account] = (await session.list()).accounts;
+  const { url } = await session.add(account!, "a", program("3"));
+  const [kept] = (await session.list()).vaults as [Kept];
+  await session.enter({ ...kept, name: null }, program("2"), "b");
+  const { worker, keys } = cf.at(new URL(url).host)!;
+  assert.equal(worker.code, program("3").code);
+  assert.equal(keys.length, 2);
+});
+
+test("only looking at an old cloud gives it no name", async () => {
+  const { cf, session } = await signedIn("Home");
+  addOld(cf, "Home");
+  await session.enter((await session.list()).vaults[0]!, program(), null);
+  assert.deepEqual((await session.list()).vaults.map((v) => [v.name, v.version]), [[null, 2]]);
+  await session.enter((await session.list()).vaults[0]!, program(), "Notes");
+  assert.equal((await session.list()).vaults[0]!.name, "Notes");
+});
+
+test("deleting: only that one, and one that is just gone is not listed", async () => {
+  const { cf, session } = await signedIn("Home");
+  const [account] = (await session.list()).accounts;
+  for (const name of ["a", "b"]) await session.add(account!, name, program());
+  const [a, b] = (await session.list()).vaults as [Kept, Kept];
+  await session.remove(a);
+  assert.deepEqual((await session.list()).vaults, [b]);
+  await assert.rejects(session.remove(a), /404 10007/);
+  // The real list goes on showing it for a moment.
+  cf.instead.set(`GET /accounts/${account!.id}/workers/scripts/${b.script}/settings`, { status: 404, text: '{"success":false,"errors":[{"code":10007,"message":"gone"}]}' });
+  assert.deepEqual((await session.list()).vaults, []);
+});
+
+test("an account that cannot be read is named, and the others are still shown", async () => {
+  const { cf, session } = await signedIn("Home", "Shared");
+  addOld(cf, "Home");
+  const [id] = [...cf.accounts].find(([, a]) => a.name === "Shared")!;
+  cf.instead.set(`GET /accounts/${id}/workers/scripts`, { status: 403, text: '{"success":false,"errors":[{"code":10000,"message":"no"}]}' });
+  const { vaults, unread } = await session.list();
+  assert.deepEqual([vaults.length, unread.map((a) => a.name)], [1, ["Shared"]]);
+});
+
+test("when Cloudflare refuses, its reason is passed on, and no half vault is left", async () => {
+  const { cf, session } = await signedIn("Home");
+  const [account] = (await session.list()).accounts;
+  const real = cf.ask;
+  const failing = (pattern: RegExp, text: string): Session => {
+    const s = Object.create(session) as Session & { ask: unknown };
+    Object.defineProperty(s, "ask", { value: async (...a: Parameters<typeof real>) => (pattern.test(`${a[0]} ${a[1]}`) ? { status: 400, text } : real(...a)) });
+    return s;
   };
-  return { cloudflare: new Cloudflare(ask), asked };
-}
-
-test("the sum is the one from Cloudflare's documentation", async () => {
-  for (const [k, g] of [[1, 1], [3, 50], [40, 25]] as const) {
-    for (let i = 0; i < 20; i++) {
-      const seed = randomBytes(32).toString("base64url");
-      assert.equal(Buffer.from(await solve({ challengeToken: "", seed, k, g })).toString("base64"), documented(seed, k, g));
-    }
-  }
-});
-
-test("with the size Cloudflare really asks for, the app gets its turn again and again", async () => {
-  let turns = 0;
-  const beat = setInterval(() => turns++, 1);
-  const began = performance.now();
-  await solve({ challengeToken: "", seed: randomBytes(32).toString("base64url"), k: 1000, g: 2000 });
-  clearInterval(beat);
-  const took = performance.now() - began;
-  console.log(`    ${Math.round(took)} ms, ${turns} turns`);
-  // On average, because on a busy computer a single pause says nothing about this code.
-  assert.ok(turns >= 5 && took / turns < 200, `${turns} turns in ${took} ms`);
-});
-
-test("a challenge beyond Cloudflare's own bounds is refused", async () => {
-  const seed = randomBytes(32).toString("base64url");
-  await assert.rejects(solve({ challengeToken: "", seed, k: 8001, g: 8000 }), NotMade);
-  await assert.rejects(solve({ challengeToken: "", seed: "AAAA", k: 1, g: 1 }), NotMade);
-  await assert.rejects(solve({ challengeToken: "", seed, k: 0, g: 1 }), NotMade);
-});
-
-test("sets everything up and returns where it is", async () => {
-  const { cloudflare, asked } = standIn();
-  const place = await cloudflare.make(program);
-  assert.equal(place.url, "https://antist-simple-sync.quiet-sea.workers.dev");
-  assert.ok(place.token.length >= 40);
-  assert.deepEqual(place.claim, { url: "https://dash.cloudflare.com/claim-preview?claimToken=x", by: Date.parse("2027-01-01T12:00:00Z") });
-  const upload = asked.find((a) => a.what.startsWith("PUT"))!;
-  const form = await new Response(upload.text, { headers: { "Content-Type": upload.type! } }).formData();
-  assert.deepEqual(JSON.parse(form.get("metadata") as string), {
-    compatibility_date: "2026-12-01", migrations: { new_tag: "v1" }, main_module: "worker.js",
-    bindings: [{ name: "VAULT" }, { type: "secret_text", name: "ACCESS_TOKEN", text: place.token }],
-  });
-  const file = form.get("worker.js") as File;
-  assert.equal(await file.text(), program.code);
-  assert.equal(file.type, "application/javascript+module");
-  assert.ok(asked.every((a) => (a.key === "secret") === a.what.includes("/accounts/")), "the key goes only where it belongs");
-  assert.notEqual((await standIn().cloudflare.make(program)).token, place.token);
-});
-
-test("when Cloudflare refuses, its reason is passed on", async () => {
-  for (const [what, status, text, expected] of [
-    ["POST /provisioning/previews/challenge", 429, "slow down", /^429$/],
-    ["POST /provisioning/previews", 403, '{"success":false,"errors":[{"code":1,"message":"not here"}]}', /^403 1 not here$/],
-    ["PUT /accounts/acc/workers/scripts/antist-simple-sync", 400, '{"success":false,"errors":[{"code":10021,"message":"bad"}]}', /10021 bad/],
-  ] as const) {
-    await assert.rejects(standIn({ [what]: { status, text } }).cloudflare.make(program), (e: Error) => e instanceof NotMade && expected.test(e.message));
-  }
-});
-
-test("only a page of Cloudflare itself is ever opened", async () => {
-  for (const url of ["https://evil.example/claim", "https://cloudflare.com.evil.example/", "javascript:alert(1)", "https://notcloudflare.com/"]) {
-    const answer = { status: 200, text: JSON.stringify({ success: true, result: { account: { id: "acc", apiToken: "secret" }, claim: { url, expiresAt: "2027-01-01T12:00:00Z" } } }) };
-    await assert.rejects(standIn({ "POST /provisioning/previews": answer }).cloudflare.make(program), NotMade);
-  }
+  await assert.rejects(failing(/PUT .*scripts/, '{"success":false,"errors":[{"code":10021,"message":"bad"}]}').add(account!, "a", program()), /^Error: 400 10021 bad$/);
+  await assert.rejects(failing(/POST .*subdomain/, "<html>").add(account!, "a", program()), /^Error: 400$/);
+  assert.equal(cf.owned("Home").workers.size, 0);
 });

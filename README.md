@@ -5,22 +5,26 @@ Keeps the notes in your vault the same on your computer and your phone, through 
 - **One note stays one note.** If both devices changed different places, both changes are kept. If both rewrote the same sentence, the later one stays and the other goes into the history. No conflict copies, no questions.
 - **Nothing is thrown away silently.** Replaced sentences, deleted notes and versions that were cut down at once can be brought back in the settings, one by one or all that were deleted together.
 - **Encrypted on your device.** Names and contents are encrypted with your password before they leave (PBKDF2, AES-256-GCM). The server cannot read them. If the password is lost, nobody can open the stored copy.
-- **Little to set up.** One button on the first device, then scan a QR code on the next one and type the password.
+- **Little to set up.** Sign in to Cloudflare on every device, choose the vault and type its password. Vaults can be added and deleted in the plugin.
 
 ## What it needs, and what it connects to
 
-- **Your own Cloudflare account.** The plugin talks to the small server in the `server` folder, which runs in your account, and while setting it up to `api.cloudflare.com`. There is no server of the author, no telemetry and no advertising. It is not related to the plugins called "Simple Sync" and "SimpleSync", which need servers of another kind.
+- **Your own Cloudflare account.** The plugin talks to the small server in the `server` folder, which runs in your account, and for signing in and managing your vaults to `api.cloudflare.com` and `dash.cloudflare.com`. Your notes never pass through a server of the author, and there is no telemetry and no advertising. It is not related to the plugins called "Simple Sync" and "SimpleSync", which need servers of another kind.
 - Cloudflare's [free plan](https://developers.cloudflare.com/durable-objects/platform/pricing/) was enough in testing: the first upload of 4,600 files used 28% of one day's free writes. Cloudflare also sells paid plans; the plugin does not need one.
 - By using the plugin you agree to its [terms of use and privacy](docs/terms.en.md) ([中文](docs/terms.zh.md), [日本語](docs/terms.ja.md)). In short: the author collects nothing and never receives your notes.
 - The connection data and the key are kept in Obsidian's secret storage. What the device remembers about earlier syncs is kept outside the vault.
 
 ## Setting up
 
-1. Install the plugin, open its settings and choose "Connect to Cloudflare". Choose a password and accept Cloudflare's terms.
-2. Your browser opens Cloudflare. Sign in, or sign up, and confirm that you want to keep what the plugin has set up. Once the page says "Your site is claimed" you can close it. The new address takes some minutes to work; then syncing starts by itself. Confirming has to happen within an hour; otherwise Cloudflare deletes it, and you press the button again. Your notes stay on your device in any case.
-3. On the next device install the plugin too. On the first one choose "Show QR code", scan it with the camera of the new device and type the same password. For a computer choose "Copy link" and open the link there. An empty vault that is not stored in iCloud is the safest start on an iPhone.
+1. Install the plugin, open its settings and choose "Sign in to Cloudflare". Your browser opens; sign in, or sign up first, and authorize the plugin. The browser then brings you back to Obsidian.
+2. On the first device choose "Make new", give the vault a name and a password. A new address takes some minutes to work; then syncing starts by itself.
+3. On every other device install the plugin, sign in to the same Cloudflare account, choose the vault from the list and type its password. An empty vault that is not stored in iCloud is the safest start on an iPhone.
 
-The plugin uses Cloudflare's [claim deployments](https://developers.cloudflare.com/workers/platform/claim-deployments/): it sets up the server in a temporary account, which becomes yours when you confirm. It never sees your Cloudflare password and keeps no access to your account.
+If you would rather not sign in on a device, choose "Show QR code" or "Copy link" on one that is connected already.
+
+Under "Vaults in the cloud" in the settings you can see all vaults in your account, add one, move this device to another one, or delete one. Deleting removes the notes and their history from the cloud for good, which is why the name has to be typed; the notes on your devices stay. Vaults that earlier versions of the plugin made are found too. Joining one gives it the current server program, and devices that already use it stay connected.
+
+The plugin signs in through [Cloudflare's OAuth](https://developers.cloudflare.com/fundamentals/oauth/). It never sees your Cloudflare password. Cloudflare has no permission that is limited to single Workers a plugin made itself, so the page asks for all Workers in the accounts you select. The plugin only works with Workers named `antist-simple-sync` that hold a vault, keeps the sign-in in memory, and gives it back when you close the list.
 
 ### By hand
 
@@ -43,7 +47,7 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 电脑和手机上的 Obsidian 笔记自动保持一致，存在你自己的 Cloudflare 账号里。笔记先在设备上加密再上传，云端看不懂。两边改了不同地方会合成一篇；改了同一句，留后改的，另一句放进历史记录。不会生成冲突副本。
 
-在第一台设备的插件设置里点“连接到 Cloudflare”，设一个密码，再到自动打开的网页上登录并确认一次就行，要在一小时内完成。之后的设备扫二维码、输同一个密码。忘了密码，云端的笔记谁也打不开。主题、插件和设置不同步。手机只在 Obsidian 打开时同步。
+在插件设置里点“登录 Cloudflare”，到自动打开的网页上登录并授权，就会回到 Obsidian，看到账号里的笔记库。第一台设备点“新建”，起个名字，设一个密码；其他设备登录同一个账号，选同一个笔记库，输同一个密码。不想登录的设备，可以扫二维码或用链接。在设置的“云端的笔记库”里，可以新建、换一个或删除；删除后云端的笔记和历史找不回来，设备上的笔记还在。忘了密码，云端的笔记谁也打不开。主题、插件和设置不同步。手机只在 Obsidian 打开时同步。
 
 想马上同步，就点圆箭头：电脑上在左侧栏，手机上在每篇笔记的右上角。手机上箭头中间有对勾，表示已经同步；有斜杠，表示出了问题，点一下就能看到原因。在手机上把笔记往下拉也会同步；想让下拉做别的事，可以在 Obsidian 设置里改“下拉命令”。
 
@@ -55,7 +59,7 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 パソコンとスマートフォンの Obsidian のノートを自動で同じ状態に保ちます。保存先は自分の Cloudflare アカウントです。ノートはデバイス上で暗号化してから送信するため、クラウド側では読めません。両方のデバイスで別の場所を編集した場合はひとつにまとめ、同じ文を編集した場合は後から編集したほうを残し、もう一方は履歴に入れます。競合コピーは作りません。
 
-1 台目では、プラグインの設定で「Cloudflare に接続」を押してパスワードを決め、自動で開くページでログインして一度確認するだけです（1 時間以内に完了してください）。2 台目からは QR コードを読み取り、同じパスワードを入力するだけです。パスワードを忘れると、クラウドのノートは誰にも開けません。テーマ、プラグイン、設定は同期しません。スマートフォンでは Obsidian を開いている間だけ同期します。
+プラグインの設定で「Cloudflare にログイン」を押し、開いたページでログインして許可すると、Obsidian に戻り、アカウントにある保管庫の一覧が表示されます。1 台目では「新しく作る」を押し、名前とパスワードを決めます。ほかのデバイスでは同じアカウントでログインし、同じ保管庫を選んで、同じパスワードを入力します。ログインしたくないデバイスでは、QR コードかリンクも使えます。設定の「クラウドの保管庫」では、保管庫を新しく作る、切り替える、削除することができます。削除すると、クラウドのノートと履歴は元に戻せませんが、デバイスのノートは残ります。パスワードを忘れると、クラウドのノートは誰にも開けません。テーマ、プラグイン、設定は同期しません。スマートフォンでは Obsidian を開いている間だけ同期します。
 
 すぐに同期したいときは丸い矢印を押します。パソコンでは左のバー、スマートフォンでは各ノートの右上にあります。スマートフォンでは、矢印の中にチェックがあれば同期済み、斜線があれば問題が起きています。押すと理由が表示されます。スマートフォンでは、ノートを下に引っ張っても同期します。別の動作にしたい場合は、Obsidian の設定の「プルダウンコマンド」で変更できます。
 

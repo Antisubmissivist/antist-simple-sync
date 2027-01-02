@@ -55,9 +55,11 @@ test("one is not written like many", () => {
 test("what the texts call a button is what the button says", () => {
   for (const words of Object.values(LANGUAGES)) {
     assert.ok(words.anotherDesc.includes(words.showQr) && words.anotherDesc.includes(words.copyLink));
-    assert.ok(words.inviteByHand.includes(words.copyLink));
-    assert.ok(words.claimText("").includes(words.openCloudflare));
-    assert.ok(words.terms.includes(words.agree));
+    assert.ok(words.anotherDesc.includes(words.join));
+    assert.ok(words.inviteByHand.includes(words.copyLink) && words.inviteByHand.includes(words.join));
+    assert.ok(words.moveText.includes(words.connect));
+    assert.ok(words.waitText.includes(words.reopen));
+    assert.ok(words.terms.includes(words.makeNew));
     assert.ok(words.keyWrong.includes(words.leave) && words.cloudGone.includes(words.leave));
     assert.ok(words.keyChanged.includes(words.leave));
     assert.ok(words.joinText(1, 1).includes(words.history));

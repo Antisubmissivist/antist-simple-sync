@@ -6,7 +6,9 @@ import test from "node:test";
 import { IDBFactory } from "fake-indexeddb";
 import { CloudError, Offline } from "../src/core/cloud.ts";
 import { createSetup, openVault, toBase64, unlock } from "../src/core/crypto.ts";
+import type { Session } from "../src/plugin/cloudflare.ts";
 import { pack, unpack } from "../src/core/wire.ts";
+import { type Binding, StandIn } from "./account.ts";
 import { Device, World } from "./world.ts";
 
 const STANDIN = `
@@ -18,7 +20,7 @@ const STANDIN = `
   export const Platform = { isDesktop: false, isMobile: true };
   export class Plugin {
     manifest = { id: "antist-simple-sync" }; constructor(app) { this.app = app; }
-    addSettingTab() {} addCommand() {} addRibbonIcon(icon, title, press) { return globalThis.ribbon = globalThis.piece(icon, press); } registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler() {}
+    addSettingTab() {} addCommand() {} addRibbonIcon(icon, title, press) { return globalThis.ribbon = globalThis.piece(icon, press); } registerEvent() {} registerDomEvent() {} registerObsidianProtocolHandler(name, open) { (globalThis.links ??= {})[name] = open; }
     registerInterval(id) { clearInterval(id); } register(undo) { (this.undo ??= []).push(undo); }
   }
   export class Component {} export class MarkdownRenderer {} export class PluginSettingTab { update() {} } export class Setting { constructor() { return globalThis.part; } } export class Modal { containerEl = { isConnected: false }; contentEl = new Proxy({}, { get: () => () => globalThis.part }); setTitle() {} open() { globalThis.opened = (globalThis.opened ?? 0) + 1; this.containerEl.isConnected = true; } close() { this.containerEl.isConnected = false; } }
@@ -395,63 +397,207 @@ test("a long sync is seen on the phone: the arrows keep turning, and after a pre
   assert.equal(button.seen.length, length, "and then they stand still");
 });
 
-// -------------------------------------------------------------- a cloud of one's own
+// -------------------------------------------------------------- the vaults in one's own account
 
 const HOUR = 3600_000;
-const PAGE = "https://dash.cloudflare.com/claim-preview?claimToken=x";
-g.PROGRAM = { code: "the program" };
+const PASSWORD = "一样的密码123";
+g.PROGRAM = { code: "the program", compatibility_date: "2026-12-01", migrations: { steps: [{ new_sqlite_classes: ["VaultObject"] }] }, bindings: [{ type: "plain_text", name: "VERSION", text: "2" }] };
+const yes = { sameAgain: () => assert.fail("has a password already"), join: async () => true };
 
-/** Nothing connected yet, and an empty cloud wherever `make` is asked for one. */
-async function unconnected() {
+/** Nothing connected yet, and a Cloudflare login with one account. `clouds` are those with an address of another kind. */
+async function unconnected(cf = new StandIn("Home"), stores = new WeakMap<object, World>()) {
   const made = await plugin();
   const { p } = made;
-  let secret = "";
-  p.app.secretStorage = { getSecret: () => secret, setSecret: (_: string, v: string) => (secret = v) };
-  p.app.vault.getFiles = () => [];
+  const secrets = new Map<string, string>();
+  p.app.secretStorage = { getSecret: (k: string) => secrets.get(k) ?? "", setSecret: (k: string, v: string) => secrets.set(k, v) };
+  p.app.vault.getFiles = () => [...made.device.files.keys()];
+  p.app.vault.getName = () => "My notes";
   p.tab = { update() {} };
   const pages: string[] = [];
   g.open = (url: string) => pages.push(url);
   const clouds = new Map<string, World>();
   let internet = true;
   let connects = true;
-  g.serve = async (o: { url: string; body: ArrayBuffer }) => {
-    if (!internet || (!connects && !o.url.endsWith("/ips"))) throw new Error("net::ERR_NAME_NOT_RESOLVED");
-    if (o.url.endsWith("/ips")) return { status: 200, text: "{}" };
-    const cloud = clouds.get(new URL(o.url).host);
-    if (!cloud) throw new Error("net::ERR_NAME_NOT_RESOLVED");
-    const { header, blobs } = cloud.server.handle(o.url.split("/").pop()!, unpack(new Uint8Array(o.body)));
+  let refusals = 0;
+  const store = (host: string, token: string | undefined): World | number => {
+    const other = clouds.get(host);
+    if (other) return other;
+    const found = cf.at(host);
+    if (!found) return 404;
+    if (refusals > 0) return refusals-- && 401;
+    if (!found.keys.includes(token ?? "")) return 401;
+    if (!stores.has(found.worker.classes)) stores.set(found.worker.classes, new World());
+    return stores.get(found.worker.classes)!;
+  };
+  g.serve = async (o: { method: "POST"; url: string; body?: ArrayBuffer; contentType?: string; headers?: { Authorization?: string } }) => {
+    const { host } = new URL(o.url);
+    const key = o.headers?.Authorization?.slice("Bearer ".length);
+    if (!internet) throw new Error("net::ERR_NAME_NOT_RESOLVED");
+    if (host.endsWith(".cloudflare.com")) return cf.ask(o.method, o.url, o.body && { type: o.contentType!, data: new Uint8Array(o.body) }, key);
+    if (!connects) throw new Error("net::ERR_NAME_NOT_RESOLVED");
+    const cloud = store(host, key);
+    if (typeof cloud === "number") return { status: cloud, arrayBuffer: new ArrayBuffer(0), headers: {} };
+    const { header, blobs } = cloud.server.handle(o.url.split("/").pop()!, unpack(new Uint8Array(o.body!)));
     return { status: 200, arrayBuffer: pack(header, blobs).buffer, headers: {} };
   };
-  p.cloudflare.make = async (program: unknown) => {
-    assert.equal(program, g.PROGRAM);
-    const host = `cloud${clouds.size + 1}.example`;
-    clouds.set(host, new World());
-    return { url: `https://${host}`, token: "key", claim: { url: PAGE, by: Date.now() + HOUR } };
+  const signIn = async (): Promise<Session> => {
+    const login = await p.cloudflare.begin();
+    return p.cloudflare.finish(login, cf.agree(login.url).code);
   };
-  return { ...made, pages, clouds, secret: () => JSON.parse(secret || "null"), set: (v: object) => (secret = JSON.stringify(v)),
-    internet: (on: boolean) => (internet = on), reach: (on: boolean) => (connects = on) };
+  const create = async (name = "My notes") => {
+    const session = await signIn();
+    return p.create(session, (await session.list()).accounts[0], name, PASSWORD);
+  };
+  return { ...made, cf, stores, pages, clouds, secrets, signIn, create, secret: () => JSON.parse(secrets.get("antist-simple-sync") || "null"),
+    set: (v: object) => secrets.set("antist-simple-sync", JSON.stringify(v)),
+    internet: (on: boolean) => (internet = on), reach: (on: boolean) => (connects = on), refuse: (n: number) => (refusals = n) };
 }
+const notesIn = (cloud: World) => (cloud.server.handle("hello", { header: { marks: [] }, blobs: [] }).header as { notes: number }).notes;
 
-test("one button makes a cloud, connects to it and opens Cloudflare's page", async () => {
-  const { p, pages, device, clouds, secret } = await unconnected();
+test("signing in: the page opens, the answer is taken once, and only if it was asked for here", async () => {
+  const { p, pages, cf, secrets } = await unconnected();
+  const back = g.links["antist-simple-sync-login"] as (o: object) => void;
+  const settled = () => new Promise((go) => setTimeout(go, 50));
+  back({ code: "x", state: "y" });
+  await settled();
+  assert.match(notices.splice(0).join(), /^这次登录已经失效/);
+  await p.signIn();
+  assert.equal(pages.length, 1);
+  const answer = cf.agree(pages[0]!);
+  back({ ...answer, state: "of somebody else" });
+  await settled();
+  assert.match(notices.splice(0).join(), /^这次登录已经失效/);
+  assert.equal(cf.keys.size, 0);
+  // A phone may have closed the app meanwhile: what is needed was kept, and is forgotten now.
+  assert.ok(JSON.parse(secrets.get("antist-simple-sync-login")!).verifier);
+  g.opened = 0;
+  back(answer);
+  await settled();
+  assert.deepEqual([notices, g.opened, cf.keys.size, secrets.get("antist-simple-sync-login")], [[], 1, 1, ""]);
+  back(answer);
+  await settled();
+  assert.match(notices.splice(0).join(), /^这次登录已经失效/);
+  await p.signIn();
+  back({ error: "access_denied", state: new URL(pages[1]!).searchParams.get("state") });
+  await settled();
+  assert.deepEqual(notices, ["没有授权，什么都没有改动。"]);
+});
+
+test("the second device signs in to the same account, finds the vault of the first one and syncs with it", async () => {
+  const first = await unconnected();
+  first.device.put("first.md", "第一台");
+  assert.match(await first.p.create(await first.signIn(), { id: "x", name: "" }, "a", "短"), /8/);
+  assert.equal(first.cf.owned("Home").workers.size, 0);
+  assert.equal(await first.create(), null);
+  assert.match(first.p.status, /^已同步 /);
+  const { url } = first.secret();
+
+  const second = await unconnected(first.cf, first.stores);
+  second.device.put("second.md", "第二台");
+  const session = await second.signIn();
+  const { vaults } = await session.list();
+  assert.deepEqual(vaults.map((v) => [v.name, v.url]), [["My notes", url]]);
+  second.refuse(2); // a new key may take a second or two
+  assert.equal(await second.p.join(() => second.p.key(session, vaults[0]!), PASSWORD, yes, 5), null);
+  assert.match(second.p.status, /^已同步 /);
+  assert.equal(second.device.text("first.md"), "第一台");
+  assert.notEqual(second.secret().token, first.secret().token, "a key of its own");
+  assert.equal(second.p.isHere(vaults[0]), true);
+  const third = await unconnected(first.cf, first.stores);
+  const again = await third.signIn();
+  assert.match(await third.p.join(() => third.p.key(again, vaults[0]!), "错的密码错的密码", yes, 5), /^密码不对/);
+  assert.equal(third.p.connected, false);
+  assert.equal(await third.p.join(() => third.p.key(again, vaults[0]!), PASSWORD, yes, 5), null);
+  assert.deepEqual([third.device.text("first.md"), third.device.text("second.md")], ["第一台", "第二台"]);
+});
+
+test("a cloud from before there was signing in: found, joined, and its first device goes on", async () => {
+  const cf = new StandIn("Home", "Quiet Otter");
+  const bindings: Binding[] = [{ type: "secret_text", name: "ACCESS_TOKEN", text: "old key" }];
+  cf.owned("Quiet Otter").workers.set("antist-simple-sync", { created: 1, code: "old", bindings, classes: ["VaultObject"] });
+  const old = await unconnected(cf);
+  const link = Buffer.from(JSON.stringify({ url: "https://antist-simple-sync.quiet-otter.workers.dev", token: "old key" })).toString("base64");
+  assert.equal(await old.p.connect(link, PASSWORD, { ...yes, sameAgain: async () => true }), null);
+  old.device.put("old.md", "早就有的");
+  await old.p.sync();
+
+  const { p, device, signIn } = await unconnected(cf, old.stores);
+  const session = await signIn();
+  const { vaults } = await session.list();
+  assert.deepEqual(vaults.map((v) => [v.name, v.account.name]), [[null, "Quiet Otter"]]);
+  assert.equal(await p.countIn(session, vaults[0]), 1);
+  assert.equal(await p.join(() => p.key(session, vaults[0]!), PASSWORD, yes, 5), null);
+  assert.equal(device.text("old.md"), "早就有的");
+  assert.equal((await session.list()).vaults[0]!.name, "My notes");
+  const hello = await p.hello({ call: async () => ({ header: 1 }) }, 0);
+  assert.equal(hello, 1);
+  const { status } = await g.serve({ method: "POST", url: "https://antist-simple-sync.quiet-otter.workers.dev/v1/hello", headers: { Authorization: "Bearer old key" }, body: pack({ marks: [] }).buffer });
+  assert.equal(status, 200, "the key of the first device still works");
+});
+
+test("a new vault while connected: this device moves there, and the old one stays", async () => {
+  const { p, cf, create, secret, device } = await unconnected();
   device.put("n.md", "一");
-  assert.match(await p.create("短"), /8/);
-  assert.equal(clouds.size, 0);
-  assert.equal(await p.create("一样的密码123"), null);
-  assert.deepEqual(pages, [PAGE]);
+  await create("a");
+  const { url } = secret();
+  assert.equal(await create("b"), null);
+  assert.notEqual(secret().url, url);
   assert.match(p.status, /^已同步 /);
-  assert.equal(p.claim.url, PAGE);
-  assert.equal(secret().url, "https://cloud1.example");
-  const link = new URL(p.link);
-  assert.deepEqual(JSON.parse(Buffer.from(link.searchParams.get("code")!, "base64").toString()), { url: "https://cloud1.example", token: "key" }, "the other devices get nothing about the claim");
+  assert.equal(cf.owned("Home").workers.size, 2);
+});
+
+test("deleting: the notes stay on the devices, this one stops, and another one is told", async () => {
+  const { p, cf, create, secret, device, signIn } = await unconnected();
+  device.put("n.md", "一");
+  await create("a");
+  const gone = secret();
+  const session = await signIn();
+  const [a] = (await session.list()).vaults;
+  assert.equal(await p.countIn(session, a), 1);
+  await p.remove(session, a);
+  assert.deepEqual([p.connected, device.text("n.md"), cf.owned("Home").workers.size], [false, "一", 0]);
+  // On another device that used it.
+  await create("b");
+  const [b] = (await session.list()).vaults;
+  const other = secret();
+  assert.equal(p.isHere(b), true);
+  await session.remove(b!);
+  notices.length = 0;
+  await p.sync();
+  assert.match(p.status, /^找不到云端的笔记库了/);
+  assert.equal(notices.length, 1);
+  assert.equal(device.text("n.md"), "一");
+  assert.notEqual(other.url, gone.url);
+  // Deleting one that is not used here changes nothing here.
+  await p.disconnect();
+  await create("c");
+  await session.add((await session.list()).accounts[0]!, "d", g.PROGRAM);
+  const d = (await session.list()).vaults.find((v) => v.name === "d")!;
+  await p.remove(session, d);
+  assert.equal(p.connected, true);
+  assert.equal(secret().url, (await session.list()).vaults[0]!.url);
+});
+
+test("Cloudflare refuses while making a vault: said, and nothing changes here", async () => {
+  const { p, cf, signIn, create, secret, device } = await unconnected();
+  device.put("n.md", "一");
+  await create("a");
+  const before = secret();
+  const session = await signIn();
+  const [account] = (await session.list()).accounts;
+  cf.instead.set(`GET /accounts/${account!.id}/workers/subdomain`, { status: 403, text: '{"success":false,"errors":[{"code":1,"message":"not here"}]}' });
+  assert.equal(await p.create(session, account, "b", PASSWORD), "Cloudflare 没有接受这次操作（403 1 not here）。");
+  cf.instead.clear();
+  await session.end();
+  assert.match(await p.create(session, account, "b", PASSWORD), /^这次登录已经失效/);
+  assert.deepEqual(secret(), before);
 });
 
 test("the new address does not work for some minutes: nothing waits for it, and the sync starts by itself", async () => {
-  const { p, clouds, reach, pages, device } = await unconnected();
+  const { p, cf, stores, create, reach, secret, device } = await unconnected();
   device.put("n.md", "一");
   reach(false);
-  assert.equal(await p.create("一样的密码123"), null);
-  assert.deepEqual(pages, [PAGE], "confirming does not have to wait");
+  assert.equal(await create(), null);
   assert.match(p.status, /还没生效/);
   assert.deepEqual(notices, [], "nothing is wrong");
   await p.tick();
@@ -459,57 +605,107 @@ test("the new address does not work for some minutes: nothing waits for it, and 
   reach(true);
   await p.tick();
   assert.match(p.status, /^已同步 /);
-  assert.equal(clouds.size, 1);
+  assert.equal(secret().claim, undefined, "from now on, not being reached means something");
   // Another device gets in with the password, although the cloud was still empty when it was chosen.
-  const stored = clouds.get("cloud1.example")!.server.handle("hello", { header: { marks: [] }, blobs: [] }).header as { setup: typeof setup; notes: number };
-  assert.equal(stored.notes, 1);
-  await unlock("一样的密码123", stored.setup);
+  const world = stores.get(cf.at(new URL(secret().url).host)!.worker.classes)!;
+  const stored = world.server.handle("hello", { header: { marks: [] }, blobs: [] }).header as { setup: typeof setup };
+  assert.equal(notesIn(world), 1);
+  await unlock(PASSWORD, stored.setup);
   await assert.rejects(unlock("别的密码4567", stored.setup));
 });
 
-test("an unconfirmed cloud that Cloudflare took away is told apart from being offline, and a new one gets all notes", async () => {
-  const { p, clouds, secret, set, device, internet } = await unconnected();
+test("a cloud of an earlier version that was never confirmed and taken away is told apart from being offline", async () => {
+  const { p, clouds, create, secret, set, device, internet } = await unconnected();
   device.put("n.md", "一");
-  await p.create("一样的密码123");
-  p.claimed();
-  assert.equal(p.claim, null);
-  assert.equal(secret().claim.url, "", "the address is as good as a key, so it is not kept");
-  set({ ...secret(), claim: { url: "", by: Date.now() - 1 } });
-  clouds.delete("cloud1.example");
+  await create();
+  const { url: _, ...rest } = secret();
+  set({ ...rest, url: "https://taken.example", claim: { url: "", by: Date.now() - 1 } });
+  clouds.set("taken.example", new World());
+  await p.onunload();
+  const { serve } = g;
+  g.serve = async (o: { url: string }) => { if (o.url.includes("taken.example")) throw new Error("net::ERR_NAME_NOT_RESOLVED"); return serve(o); };
   internet(false);
-  await p.sync();
+  await p.start();
   assert.equal(p.status, explain(new Offline()));
   internet(true);
   await p.sync();
-  assert.match(p.status, /^找不到云端了/);
-  await p.disconnect();
-  clouds.set("taken", new World());
-  assert.equal(await p.create("一样的密码123"), null);
+  assert.match(p.status, /^找不到云端的笔记库了/);
   assert.equal(device.text("n.md"), "一");
-  const last = [...clouds.values()].at(-1)!.server.handle("hello", { header: { marks: [] }, blobs: [] }).header as { notes: number };
-  assert.equal(last.notes, 1);
 });
 
-test("still there after the time is over: it was confirmed, and nothing is left to do", async () => {
-  const { p, secret, set } = await unconnected();
-  await p.create("一样的密码123");
+test("one of an earlier version that still works after its time was confirmed", async () => {
+  const { p, create, secret, set } = await unconnected();
+  await create();
+  set({ ...secret(), claim: { url: "https://dash.cloudflare.com/claim-preview?claimToken=x", by: Date.now() + HOUR } });
   await p.sync();
-  assert.ok(secret().claim, "not before");
-  set({ ...secret(), claim: { url: PAGE, by: Date.now() - 1 } });
+  assert.ok(secret().claim, "not known yet");
+  set({ ...secret(), claim: { url: "", by: Date.now() - 1 } });
   await p.sync();
   assert.equal(secret().claim, undefined);
   assert.match(p.status, /^已同步 /);
 });
 
-test("reminds once, shortly before it is too late", async () => {
-  const { p, secret, set } = await unconnected();
-  await p.create("一样的密码123");
+/** A cloud that another device has been using, with one note in it, and the link that this device shows. */
+async function elsewhere(clouds: Map<string, World>) {
+  const w = new World();
+  w.time = Date.now();
+  w.server.handle("setup", { header: { setup }, blobs: [] });
+  clouds.set("first.example", w);
+  const pc = await new Device(w, "pc").start({ setup, vault: await openVault(dataKey) });
+  pc.put("there.md", "那台写的");
+  await pc.engine.sync();
+  const code = Buffer.from(JSON.stringify({ url: "https://first.example", token: "key" })).toString("base64");
+  return { pc, code, link: `obsidian://antist-simple-sync?code=${encodeURIComponent(code)}` };
+}
+
+test("the second device made a cloud of its own by mistake: the link of the first one moves it over", async () => {
+  const { p, clouds, device, secret, create, cf, stores } = await unconnected();
+  device.put("here.md", "这台写的");
+  await create();
+  const mine = secret().url;
+  const { pc, link } = await elsewhere(clouds);
+  p.app.vault.getFiles = () => [{}];
+  const asked: number[][] = [];
+  const ask = (answer: boolean) => ({ sameAgain: () => assert.fail("has a password already"), join: async (...n: number[]) => { asked.push(n); return answer; } });
+  const { engine } = p;
+  for (const [password, answer, says] of [["错的密码错的密码", true, /^密码不对/], ["一样的密码123", false, /^没有连接/]] as const) {
+    assert.match(await p.connect(link, password, ask(answer)), says);
+    assert.equal(secret().url, mine, "stays where it was");
+    assert.equal(p.engine, engine);
+  }
+  assert.equal(await p.connect(link, "一样的密码123", ask(true)), null);
+  assert.deepEqual(asked, [[1, 1], [1, 1]]);
+  assert.equal(secret().url, "https://first.example");
+  assert.notEqual(p.engine, engine);
+  assert.match(p.status, /^已同步 /);
+  await pc.engine.sync();
+  for (const d of [device, pc]) assert.deepEqual([d.text("here.md"), d.text("there.md")], ["这台写的", "那台写的"]);
+  assert.equal(notesIn(stores.get(cf.at(new URL(mine).host)!.worker.classes)!), 1, "the other cloud is left as it was");
+});
+
+test("a link opened on a connected device: nothing to do for its own cloud, a question for another one", async () => {
+  const { p, clouds, create } = await unconnected();
+  await create();
+  const { code } = await elsewhere(clouds);
   g.opened = 0;
-  await p.tick();
-  assert.equal(g.opened, 0);
-  set({ ...secret(), claim: { url: PAGE, by: Date.now() + 15 * 60_000 } });
-  for (let i = 0; i < 3; i++) await p.tick();
-  assert.equal(g.opened, 1);
+  g.links["antist-simple-sync"]({ code: new URL(p.link).searchParams.get("code") });
+  assert.deepEqual([notices.splice(0), g.opened], [["这台设备已经连接好了。"], 0]);
+  g.links["antist-simple-sync"]({ code });
+  assert.deepEqual([notices, g.opened], [[], 1]);
+});
+
+test("a pasted link works as a whole, with spaces around it, or only the part that matters", async () => {
+  const { p, clouds } = await unconnected();
+  const { code, link } = await elsewhere(clouds);
+  const ask = { ...yes, join: () => assert.fail("was not reached") };
+  for (const text of ["", "hello", link.slice(0, -9), "obsidian://antist-simple-sync?code=%", "https://example.com/?code=abc"]) {
+    assert.match(await p.connect(text, "一样的密码123", ask), /^这个链接不完整/, text);
+    assert.equal(p.connected, false);
+  }
+  for (const text of [link, `  ${link}\n`, code]) {
+    assert.equal(await p.connect(text, "一样的密码123", yes), null, text);
+    await p.disconnect();
+  }
 });
 
 // -------------------------------------------------------------- the pause between syncs, and the free quota

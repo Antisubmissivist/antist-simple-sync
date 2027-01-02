@@ -25,6 +25,8 @@ jobs:
           node-version: 24
       - name: The tag must be the version in the manifest
         run: test "$(node -p 'require("./manifest.json").version')" = "$TAG"
+      - name: Signing in only works once the plugin is registered at Cloudflare
+        run: grep -qE '^const CLIENT = "[0-9a-f-]{16,}";' src/plugin/cloudflare.ts
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check
       - run: npm run build

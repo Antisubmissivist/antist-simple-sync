@@ -65,11 +65,11 @@ const fill = (values) => app.run(async (values, t) => {
 }, values, { connect: t.connect, ok: t.ok });
 
 const ABOUT = [title("how", language), title("terms", language), t.source];
-const BEFORE = [t.toCloudflare, t.another, ...ABOUT];
-const AFTER = [t.sync, t.auto, t.every, t.history, t.invite, t.password, ...ABOUT];
+const BEFORE = [t.signIn, t.another, ...ABOUT];
+const AFTER = [t.sync, t.auto, t.every, t.history, t.invite, t.vaults, t.password, ...ABOUT];
 try {
   await step("before connecting, the search finds the rows by name, description and alias", async () => {
-    await finds(t.toCloudflare, t.toCloudflare);
+    await finds(t.signIn, t.signIn);
     await finds(t.anotherDesc.slice(4, 16).trim(), t.another);
     await finds("QR code", t.another);
     await finds("Antist", "Antist Simple Sync");
@@ -88,8 +88,8 @@ try {
   await step("after connecting, page and search change by themselves", async () => {
     const names = await app.run(() => [...window.app.setting.activeTab.containerEl.querySelectorAll(".setting-item-name")].map((e) => e.textContent));
     assert.deepEqual(names, AFTER);
-    for (const [text, name] of [[t.auto, t.auto], [t.historyAliases[0], t.history], ["iPhone", t.invite], ["password", t.password], [t.syncNow, t.sync], ["interval", t.every], ["minutes", t.every], ["privacy", ABOUT[1]], ["how it works", ABOUT[0]], ["source code", t.source]]) await finds(text, name);
-    await misses(t.toCloudflare, t.toCloudflare);
+    for (const [text, name] of [[t.auto, t.auto], [t.historyAliases[0], t.history], ["iPhone", t.invite], ["vaults", t.vaults], ["password", t.password], [t.syncNow, t.sync], ["interval", t.every], ["minutes", t.every], ["privacy", ABOUT[1]], ["how it works", ABOUT[0]], ["source code", t.source]]) await finds(text, name);
+    await misses(t.signIn, t.signIn);
   });
   await step("the status on the page follows a sync, and the switch works", async () => {
     await rows();
@@ -177,7 +177,7 @@ try {
     await quit(app);
     app = await launch(`settings-${language}`, PORT, root, { language });
     await finds(t.invite, t.invite);
-    await misses(t.toCloudflare, t.toCloudflare);
+    await misses(t.signIn, t.signIn);
     assert.equal(await app.run(() => window.app.plugins.plugins["antist-simple-sync"].every), 15);
   });
   await step("choosing a result opens the page at that row", async () => {

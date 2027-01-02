@@ -1,5 +1,6 @@
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync } from "node:fs";
 import { build } from "esbuild";
+import { pack } from "./server/pack.mjs";
 
 const banner = `/*
 Antist Simple Sync. Copyright (c) 2027 Antist. MIT License.
@@ -23,24 +24,6 @@ OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */`;
 
-// What the plugin puts into the person's own Cloudflare account, see src/plugin/cloudflare.ts.
-const server = await build({
-  entryPoints: ["server/worker.ts"],
-  bundle: true,
-  format: "esm",
-  target: "es2022",
-  minify: true,
-  external: ["cloudflare:workers"],
-  write: false,
-});
-const { compatibility_date, durable_objects, migrations: [{ tag, ...step }] } = JSON.parse(readFileSync("server/wrangler.jsonc", "utf8"));
-const program = {
-  code: server.outputFiles[0].text,
-  compatibility_date,
-  bindings: durable_objects.bindings.map((b) => ({ type: "durable_object_namespace", ...b })),
-  migrations: { new_tag: tag, steps: [step] },
-};
-
 await build({
   entryPoints: ["src/plugin/main.ts"],
   bundle: true,
@@ -48,7 +31,7 @@ await build({
   target: "es2021",
   external: ["obsidian"],
   loader: { ".md": "text" },
-  define: { PROGRAM: JSON.stringify(program) },
+  define: { PROGRAM: JSON.stringify(await pack()) },
   banner: { js: banner },
   outfile: "main.js",
 });

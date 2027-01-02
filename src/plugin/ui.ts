@@ -2,10 +2,10 @@ import { type App, Component, MarkdownRenderer, Modal, Notice, PluginSettingTab,
 import qrcode from "qrcode-generator";
 import type { Held, OldVersion } from "../core/engine.ts";
 import { isText } from "../core/resolve.ts";
-import { type Claim, PRIVACY, TERMS } from "./cloudflare.ts";
+import type { Account, Found, Kept, Place, Session } from "./cloudflare.ts";
 import { type Page, REPOSITORY } from "./docs.ts";
 import type SimpleSync from "./main.ts";
-import { docs, explain, stamp, t } from "./main.ts";
+import { docs, explain, NEW_KEY, type Questions, stamp, t } from "./main.ts";
 
 /** One row of the settings. Obsidian's settings search finds it by name, description and aliases. */
 interface Row extends SettingDefinitionRender { render: (row: Setting) => void | (() => void) }
@@ -25,13 +25,8 @@ export class SettingTab extends PluginSettingTab {
 }
 
 function connectedRows(plugin: SimpleSync): Row[] {
-  const { claim } = plugin;
-  const unconfirmed: Row[] = claim === null ? [] : [{
-    name: t.claimTitle, desc: t.claimText(stamp(claim.by).slice(-5)),
-    render: (row) => claimButtons(row, plugin, claim, () => {}),
-  }];
   let showEvery = () => {};
-  return [...unconfirmed, {
+  return [{
     name: t.sync, aliases: t.syncAliases,
     render: (row) => {
       const show = () => {
@@ -85,6 +80,12 @@ function connectedRows(plugin: SimpleSync): Row[] {
     name: t.invite, desc: t.inviteDesc, aliases: t.inviteAliases,
     render: (row) => {
       row.addButton((b) => b.setButtonText(t.showQr).onClick(() => new InviteModal(plugin).open()));
+      row.addButton((b) => b.setButtonText(t.copyLink).onClick(() => copyLink(plugin)));
+    },
+  }, {
+    name: t.vaults, desc: t.vaultsDesc, aliases: t.vaultsAliases,
+    render: (row) => {
+      row.addButton((b) => b.setButtonText(t.manage).onClick(() => plugin.signIn()));
     },
   }, {
     name: t.password, desc: t.passwordSet, aliases: t.passwordSetAliases,
@@ -115,17 +116,25 @@ function aboutRows(plugin: SimpleSync): Row[] {
 
 const everyDesc = ({ auto, every }: SimpleSync) => (auto ? t.everyDesc(every) : t.everyOff);
 
-/** As long as nothing is connected: one button, and how to join if there is a cloud already. */
+/** As long as nothing is connected: sign in and choose a vault, or use the link of another device. */
 function startRows(plugin: SimpleSync, chosen: () => void): Row[] {
   return [{
-    name: t.toCloudflare, desc: t.toCloudflareDesc, aliases: t.connectAliases,
+    name: t.signIn, desc: t.signInDesc, aliases: t.connectAliases,
     render: (row) => {
-      row.addButton((b) => b.setButtonText(t.connect).setCta().onClick(() => {
+      row.addButton((b) => b.setButtonText(t.signIn).setCta().onClick(() => {
         chosen();
-        new CreateModal(plugin).open();
+        void plugin.signIn();
       }));
     },
-  }, { name: t.another, desc: t.anotherDesc, aliases: t.inviteAliases, render: () => {} }];
+  }, {
+    name: t.another, desc: t.anotherDesc, aliases: t.inviteAliases,
+    render: (row) => {
+      row.addButton((b) => b.setButtonText(t.join).onClick(() => {
+        chosen();
+        new ConnectModal(plugin, "").open();
+      }));
+    },
+  }];
 }
 
 /** Opened by the buttons for syncing while nothing is connected. */
@@ -201,30 +210,163 @@ function passwordRow(parent: HTMLElement, name: string, desc: string, changed: (
   });
 }
 
-/** The very first device: a password and one button, then one confirmation in the browser. */
-class CreateModal extends Modal {
-  constructor(plugin: SimpleSync) {
+/** While the person is in the browser. Closed by the plugin when the answer comes. */
+export class WaitModal extends Modal {
+  constructor(plugin: SimpleSync, url: string) {
     super(plugin.app);
-    this.setTitle(t.toCloudflare);
+    this.setTitle(t.waitTitle);
+    this.contentEl.createEl("p", { text: t.waitText });
+    this.contentEl.createEl("p", { text: t.waitRights });
+    new Setting(this.contentEl).addButton((b) => b.setButtonText(t.reopen).onClick(() => window.open(url)));
+  }
+}
+
+const nameOf = ({ name, script }: Kept) => name ?? t.unnamed(script);
+
+/** All vaults in the account. What is opened from here lies on top of it, and the sign-in ends when it is closed. */
+export class VaultsModal extends Modal {
+  private readonly plugin: SimpleSync;
+  private readonly session: Session;
+  /** For some seconds the list goes on showing one that was deleted. */
+  private readonly gone = new Set<string>();
+
+  constructor(plugin: SimpleSync, session: Session) {
+    super(plugin.app);
+    this.plugin = plugin;
+    this.session = session;
+    this.setTitle(t.vaults);
+  }
+  override onOpen(): void {
+    void this.show();
+  }
+  override onClose(): void {
+    void this.session.end();
+  }
+
+  private async show(): Promise<void> {
+    const { contentEl, plugin } = this;
+    contentEl.empty();
+    contentEl.createEl("p", { text: t.reading });
+    let found: Found;
+    try {
+      found = await this.session.list();
+    } catch (e) {
+      contentEl.empty();
+      contentEl.createEl("p", { text: explain(e), cls: "mod-warning" });
+      new Setting(contentEl).addButton((b) => b.setButtonText(t.signIn).setCta().onClick(() => {
+        this.close();
+        void plugin.signIn();
+      }));
+      return;
+    }
+    contentEl.empty();
+    const { accounts, unread } = found;
+    const vaults = found.vaults.filter(({ url }) => !this.gone.has(url));
+    if (unread.length > 0) contentEl.createEl("p", { text: t.vaultsUnread(unread.map(({ name }) => name).join(", ")), cls: "mod-warning" });
+    if (vaults.length === 0) contentEl.createEl("p", { text: t.vaultsNone });
+    for (const kept of vaults) {
+      const isHere = plugin.isHere(kept);
+      const facts = [...(isHere ? [t.vaultHere] : []), t.vaultMade(stamp(kept.created).slice(0, 10)), ...(accounts.length > 1 ? [kept.account.name] : [])];
+      const row = new Setting(contentEl).setName(nameOf(kept)).setDesc(facts.join(" · "));
+      if (!isHere) row.addButton((b) => b.setButtonText(plugin.connected ? t.move : t.use).setCta().onClick(() => this.choose(kept)));
+      row.addButton((b) => b.setButtonText(t.remove).setDestructive().onClick(() => new RemoveModal(plugin, this.session, kept, () => {
+        this.gone.add(kept.url);
+        void this.show();
+      }).open()));
+    }
+    if (accounts.length > 0) {
+      new Setting(contentEl).setName(t.newVault).setDesc(t.newVaultDesc).addButton((b) => {
+        b.setButtonText(t.makeNew).onClick(() => new NewModal(plugin, this.session, { ...found, vaults }, () => this.close()).open());
+        if (vaults.length === 0) b.setCta();
+      });
+    }
+    new Setting(contentEl).setDesc(t.vaultsNote).addButton((b) => b.setButtonText(t.refresh).onClick(() => void this.show()));
+  }
+
+  private choose(kept: Kept): void {
+    let key: Promise<Place> | undefined;
+    // One key is enough, however often the password is mistyped.
+    const open = () => key ??= this.plugin.key(this.session, kept).catch((e: unknown) => {
+      key = undefined;
+      throw e;
+    });
+    new ConnectModal(this.plugin, { name: nameOf(kept), open }, () => this.close()).open();
+  }
+}
+
+/** Makes a vault out of the notes on this device. */
+class NewModal extends Modal {
+  constructor(plugin: SimpleSync, session: Session, { accounts, vaults }: Found, done: () => void) {
+    super(plugin.app);
+    this.setTitle(t.newVault);
+    if (plugin.connected) this.contentEl.createEl("p", { text: t.newWhileConnected });
+    let name = plugin.app.vault.getName();
+    let account: Account = accounts[0]!;
     let password = "";
     let again = "";
+    new Setting(this.contentEl).setName(t.vaultName).setDesc(t.vaultNameDesc).addText((input) => {
+      input.inputEl.maxLength = 100;
+      input.setValue(name).onChange((v) => (name = v));
+    });
+    if (accounts.length > 1) {
+      new Setting(this.contentEl).setName(t.vaultAccount).addDropdown((choice) => {
+        for (const { id, name: called } of accounts) choice.addOption(id, called);
+        choice.onChange((id) => (account = accounts.find((a) => a.id === id)!));
+      });
+    }
     passwordRow(this.contentEl, t.password, t.passwordNew, (v) => (password = v));
     passwordRow(this.contentEl, t.passwordAgain, "", (v) => (again = v));
-    this.contentEl.createEl("p", { text: t.terms });
-    const links = this.contentEl.createEl("p");
-    rulesLink(links, plugin.app);
-    links.appendText(" · ");
-    links.createEl("a", { text: t.termsLink, href: TERMS });
-    links.appendText(" · ");
-    links.createEl("a", { text: t.privacyLink, href: PRIVACY });
-    submit(this.contentEl, t.agree, t.making, async () => {
+    rulesLink(this.contentEl.createEl("p", { text: t.terms }), plugin.app);
+    submit(this.contentEl, t.makeNew, t.making, async () => {
+      const called = name.trim();
+      if (called === "") return t.vaultNameMissing;
+      // Two of the same name are how two devices end up syncing with nobody.
+      if (vaults.some((v) => v.name?.toLowerCase() === called.toLowerCase())) return t.vaultNameTaken(called);
       if (password !== again) return t.passwordsDiffer;
-      const problem = await plugin.create(password);
+      const problem = await plugin.create(session, account, called, password);
       if (problem === null) {
         this.close();
-        if (plugin.claim !== null) new ClaimModal(plugin, plugin.claim).open();
+        done();
+        new Notice(t.connected);
       }
       return problem;
+    });
+  }
+}
+
+/** The one thing here that cannot be undone: it says how much is at stake, and wants the name typed. */
+class RemoveModal extends Modal {
+  constructor(plugin: SimpleSync, session: Session, kept: Kept, done: () => void) {
+    super(plugin.app);
+    const name = kept.name ?? kept.script;
+    this.setTitle(t.removeTitle(name));
+    const count = this.contentEl.createEl("p", { text: t.removeCounting });
+    void plugin.countIn(session, kept).then((n) => count.setText(t.removeCount(n)), () => count.setText(t.removeUncounted));
+    this.contentEl.createEl("p", { text: t.removeText });
+    if (plugin.isHere(kept)) this.contentEl.createEl("p", { text: t.removeHere, cls: "mod-warning" });
+    let typed = "";
+    let isSame = () => {};
+    new Setting(this.contentEl).setName(t.removeType).setDesc(name).addText((input) => input.onChange((v) => {
+      typed = v;
+      isSame();
+    }));
+    const row = new Setting(this.contentEl);
+    row.addButton((b) => {
+      isSame = () => b.setDisabled(typed.trim() !== name.trim());
+      isSame();
+      b.setButtonText(t.removeForGood).setDestructive().onClick(async () => {
+        if (typed.trim() !== name.trim()) return;
+        b.setDisabled(true).setButtonText(t.removing);
+        try {
+          await plugin.remove(session, kept);
+          this.close();
+          new Notice(t.removed(name));
+          done();
+        } catch (e) {
+          row.setDesc(explain(e));
+          b.setDisabled(false).setButtonText(t.removeForGood);
+        }
+      });
     });
   }
 }
@@ -236,40 +378,27 @@ function rulesLink(parent: HTMLElement, app: App): void {
   });
 }
 
-/** What is left to do for the person. Comes again shortly before it is too late. */
-export class ClaimModal extends Modal {
-  constructor(plugin: SimpleSync, claim: Claim) {
-    super(plugin.app);
-    this.setTitle(t.claimTitle);
-    this.contentEl.createEl("p", { text: t.claimText(stamp(claim.by).slice(-5)) });
-    claimButtons(new Setting(this.contentEl), plugin, claim, () => this.close());
-  }
-}
-
-function claimButtons(row: Setting, plugin: SimpleSync, claim: Claim, done: () => void): void {
-  row.addButton((b) => b.setButtonText(t.openCloudflare).setCta().onClick(() => window.open(claim.url)));
-  row.addButton((b) => b.setButtonText(t.claimed).onClick(() => {
-    plugin.claimed();
-    done();
-  }));
-}
-
-/** Opened by the QR code or the link of another device. Only the password is left to fill in. */
+/** For a vault from the list, or with the link of another device: opened, scanned, or to be pasted here. Then only the password is left. */
 export class ConnectModal extends Modal {
-  constructor(plugin: SimpleSync, code: string) {
+  constructor(plugin: SimpleSync, from: string | { name: string; open: () => Promise<Place> }, done = () => {}) {
     super(plugin.app);
-    this.setTitle(t.connectDevice);
+    this.setTitle(plugin.connected ? t.moveTitle : typeof from === "string" ? t.connectDevice : from.name);
+    if (plugin.connected) this.contentEl.createEl("p", { text: t.moveText });
+    let link = typeof from === "string" ? from : "";
     let password = "";
+    if (from === "") new Setting(this.contentEl).setName(t.joinLink).setDesc(t.joinLinkDesc).addText((input) => input.onChange((v) => (link = v)));
     passwordRow(this.contentEl, t.password, t.passwordNew, (v) => (password = v));
     const rules = this.contentEl.createEl("p", { text: t.rulesAgreed });
     rulesLink(rules, plugin.app);
     submit(this.contentEl, t.connect, t.connecting, async () => {
-      const problem = await plugin.connect(code, password, {
+      const ask: Questions = {
         sameAgain: () => askAgain(plugin.app, password),
         join: (cloud, here) => askJoin(plugin.app, cloud, here),
-      });
+      };
+      const problem = typeof from === "string" ? await plugin.connect(link, password, ask) : await plugin.join(from.open, password, ask, NEW_KEY);
       if (problem === null) {
         this.close();
+        done();
         new Notice(t.connected);
       }
       return problem;
@@ -295,11 +424,13 @@ class InviteModal extends Modal {
     pen.fillStyle = "#000";
     for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (qr.isDark(y, x)) pen.fillRect(x + margin, y + margin, 1, 1);
     this.contentEl.createEl("p", { text: t.inviteByHand });
-    new Setting(this.contentEl).addButton((b) => b.setButtonText(t.copyLink).onClick(async () => {
-      await navigator.clipboard.writeText(plugin.link);
-      new Notice(t.copied);
-    }));
+    new Setting(this.contentEl).addButton((b) => b.setButtonText(t.copyLink).onClick(() => copyLink(plugin)));
   }
+}
+
+async function copyLink(plugin: SimpleSync): Promise<void> {
+  await navigator.clipboard.writeText(plugin.link);
+  new Notice(t.copied);
 }
 
 function askAgain(app: App, password: string): Promise<boolean> {
