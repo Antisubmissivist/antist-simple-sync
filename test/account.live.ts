@@ -18,7 +18,12 @@ const ask: Ask = async (method, url, body, key) => {
   return { status: r.status, text };
 };
 const api = "https://api.cloudflare.com/client/v4";
-const post = async (path: string, body: object) => JSON.parse((await ask("POST", api + path, { type: "application/json", data: new TextEncoder().encode(JSON.stringify(body)) })).text).result;
+const post = async (path: string, body: object) => {
+  const { status, text } = await ask("POST", api + path, { type: "application/json", data: new TextEncoder().encode(JSON.stringify(body)) });
+  const answer = JSON.parse(text);
+  if (!answer.result) throw new Error(`${path}: ${status} ${JSON.stringify(answer.errors)}`); // too many temporary accounts in an hour are refused
+  return answer.result;
+};
 const { challengeToken, seed, k, g } = await post("/provisioning/previews/challenge", {});
 assert.ok(k * g <= 64_000_000);
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest();
@@ -60,6 +65,16 @@ async function until(what: string, p: { url: string; token: string }, good: (r: 
   }
 }
 const isGood = (r: unknown) => typeof r === "object";
+/** A new key may be refused again after it was accepted, by another one of Cloudflare's servers. */
+async function sure(p: { url: string; token: string }): Promise<any> {
+  for (let i = 0; i < 60; i++) {
+    const r = await hello(p);
+    if (isGood(r)) return r;
+    say(`  refused again: ${String(r)}`);
+    await new Promise((go) => setTimeout(go, 1000));
+  }
+  throw new Error("refused for a minute");
+}
 const program = await pack();
 
 // A cloud as versions up to 1.5.0 made it, with one key and without a name.
@@ -71,7 +86,11 @@ await (session as any).open(account, "antist-simple-sync");
 const added = await session.add(account, "读书笔记 & “二”", program);
 say("one old cloud and one new vault uploaded");
 let vaults = await inside();
-assert.deepEqual(vaults.map((v) => [v.script === "antist-simple-sync", v.name, v.version]).sort(), [[false, "读书笔记 & “二”", 2], [true, null, 1]]);
+for (let i = 0; i < 30 && vaults.length < 2; i++) { // the list needs some seconds to show a new one
+  await new Promise((go) => setTimeout(go, 1000));
+  vaults = await inside();
+}
+assert.deepEqual(vaults.map((v) => [v.script === "antist-simple-sync", v.name, v.version]).sort(), [[false, "读书笔记 & “二”", 3], [true, null, 1]]);
 const kept = vaults.find((v) => v.name === null)!;
 const other = vaults.find((v) => v.name !== null)!;
 assert.equal(other.url, added.url);
@@ -82,19 +101,30 @@ await until("the new addresses work", first, isGood, 400);
 await until("... of the other one too", added, isGood, 400);
 const { setup } = await createSetup("一样的密码123");
 await cloud(first).call("setup", { setup });
-const before = (await hello(first)) as { vaultId: string };
+const before = (await sure(first)) as { vaultId: string };
 
 const second = await session.enter(kept, program, "我的笔记");
 await until("the key of the second device works", second, isGood, 120);
 await until("the key of the first device still works", first, isGood, 30);
-assert.deepEqual([(await hello(second) as any).vaultId, (await hello(first) as any).setup.salt], [before.vaultId, setup.salt], "the same notes as before");
+assert.deepEqual([(await sure(second)).vaultId, (await sure(first)).setup.salt], [before.vaultId, setup.salt], "the same notes as before");
 vaults = await inside();
-assert.deepEqual(vaults.map((v) => [v.name, v.version]).sort(), [["我的笔记", 2], ["读书笔记 & “二”", 2]].sort());
+assert.deepEqual(vaults.map((v) => [v.name, v.version]).sort(), [["我的笔记", 3], ["读书笔记 & “二”", 3]].sort());
 say("the old cloud has the new program and a name, and nothing was lost");
 const third = await session.enter(vaults.find((v) => v.name === "我的笔记")!, program, "something else");
 await until("the key of a third device works", third, isGood, 120);
 for (const p of [first, second]) await until("and an earlier one", p, isGood, 30);
 assert.equal((await inside()).find((v) => v.url === kept.url)!.name, "我的笔记", "the name stays");
+
+// Its notes were put into the other one: a label for the list, and a signpost for its devices.
+const before2 = (await inside()).find((v) => v.url === kept.url)!;
+assert.deepEqual((await cloud(first).call("move", { to: "sealed", seq: 7 })).header, { ok: false });
+assert.deepEqual((await cloud(first).call("move", { to: "sealed", seq: 0 })).header, { ok: true });
+assert.equal((await sure(second)).moved, "sealed");
+await session.label(before2, { into: other.url }, program);
+assert.deepEqual((await inside()).map((v) => [v.name, v.into]).sort(), [["我的笔记", other.url], ["读书笔记 & “二”", null]].sort());
+for (const p of [first, second, third]) await until("with the label, a key still works", p, isGood, 60);
+assert.equal((await sure(third)).moved, "sealed");
+say("labelled, and the signpost is there");
 
 await session.remove(kept);
 assert.deepEqual((await inside()).map((v) => v.name), ["读书笔记 & “二”"]);

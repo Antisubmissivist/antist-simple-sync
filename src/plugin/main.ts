@@ -1,8 +1,9 @@
 import { debounce, getLanguage, ItemView, Notice, Platform, Plugin, requestUrl, type View } from "obsidian";
 import { Cloud, CloudError, Offline, type Transport } from "../core/cloud.ts";
 import { createSetup, fromBase64, KeyChanged, newId, openVault, toBase64, unlock, WrongPassword } from "../core/crypto.ts";
-import { Engine, type Report } from "../core/engine.ts";
+import { Engine, MovedAway, type Report } from "../core/engine.ts";
 import { MemoryLost, openState, type State } from "../core/state.ts";
+import { Damaged, putInto, Restless, type Signpost } from "../core/unite.ts";
 import { MESSAGE_SIZE, type Requests, type Setup } from "../core/wire.ts";
 import { addPictures, SideButton, type State as Look, TabButton } from "./button.ts";
 import { type Account, Cloudflare, type Kept, type Place, type Program, Refused, type Session, type SigningIn } from "./cloudflare.ts";
@@ -42,8 +43,10 @@ const TIMEOUT = 60_000;
 const TIMEOUT_LARGE = 240_000;
 /** So long a new address may take until it works. Usually it is a few minutes. */
 const WAKING = 60 * 60_000;
-/** So many seconds a new key may take until it works. Usually it does at once. */
+/** So many seconds a vault may take until it answers to a new key. Usually it does at once. */
 export const NEW_KEY = 20;
+/** For so long, in milliseconds, one of Cloudflare's servers may still refuse a new key that another one has accepted. */
+const SETTLING = 90_000;
 
 interface Connection extends Place {
   dataKey: string;
@@ -54,6 +57,11 @@ interface Connection extends Place {
    */
   claim?: { url?: string; by: number };
 }
+/** Left in a vault whose notes were put into another one, so that its devices find the way. */
+interface Way { url: string; token: string; dataKey: string; setup: Setup; name: string }
+/** A vault that was looked into. `setup` is null if nothing was ever stored in it. */
+export interface Opened { kept: Kept; place: Place; setup: Setup | null; notes: number; moved: string | null }
+type Unlocked = Opened & { key: Uint8Array };
 /** Filled in by the build, so that what runs in the cloud is always the program from the same version. */
 declare const PROGRAM: Program;
 /** Asked while connecting. A "no" stops before anything is changed. */
@@ -260,13 +268,107 @@ export default class SimpleSync extends Plugin {
 
   /** A key for that vault, with the name of this one in case it has none. */
   key(session: Session, kept: Kept): Promise<Place> {
-    return session.enter(kept, PROGRAM, this.app.vault.getName());
+    return this.enter(session, kept, this.app.vault.getName());
+  }
+  private async enter(session: Session, kept: Kept, name: string | null): Promise<Place> {
+    const place = await session.enter(kept, PROGRAM, name);
+    if (!this.newKeys.has(place.token)) this.newKeys.set(place.token, Date.now());
+    return place;
   }
 
-  /** Throws if it does not say. */
-  async countIn(session: Session, kept: Kept): Promise<number> {
-    return (await this.hello(new Cloud(this.transport(await session.enter(kept, PROGRAM, null))), NEW_KEY)).notes;
+  // ------------------------------------------------------------ one vault out of several
+
+  /** With a key of its own, because that of another device cannot be read. */
+  async peek(session: Session, kept: Kept): Promise<Opened> {
+    const place = await this.enter(session, kept, null);
+    const { setup, notes, moved } = await this.hello(new Cloud(this.transport(place)), NEW_KEY);
+    return { kept, place, setup, notes, moved: moved ?? null };
   }
+
+  /** The key to what is in there. Null if the password is not the right one. */
+  async unlocked({ kept, setup }: Opened, password: string): Promise<Uint8Array | null> {
+    const own = this.connection();
+    if (own !== null && this.isHere(kept) && own.setup.wrappedKey === setup!.wrappedKey) return fromBase64(own.dataKey);
+    return unlock(password, setup!).catch((e: unknown) => {
+      if (e instanceof WrongPassword) return null;
+      throw e;
+    });
+  }
+
+  /**
+   * Puts the notes of all these vaults into the first one, from cloud to cloud. Nothing is deleted. The others
+   * are left with a signpost, and their devices, maybe this one too, go over with their next sync. Null when
+   * all is done, otherwise what to tell the person; then it can simply be started again.
+   */
+  async merge(session: Session, all: Unlocked[], say: (text: string) => void): Promise<string | null> {
+    if (this.notes.inICloud) return t.inICloud;
+    let current = "";
+    try {
+      const ways = new Map<string, string>();
+      for (const { kept, key, moved } of all) {
+        const way = moved === null ? null : await openVault(key).then((vault) => vault.openJson<Signpost>("moved", moved)).then((post) => post.to as Way, () => null);
+        if (way !== null && way.url !== kept.url && all.some((o) => o.kept.url === way.url)) ways.set(kept.url, way.url);
+      }
+      const open: Unlocked[] = [];
+      for (const one of all) {
+        // Should they lead round in a circle, the first one of it is where it ends from now on.
+        if (isRound(one.kept.url, ways)) ways.delete(one.kept.url);
+        const into = ways.get(one.kept.url);
+        if (into === undefined) open.push(one);
+        // Done before, only that the list was not told any more: its devices are on their way already.
+        else await session.label(one.kept, { into }, PROGRAM);
+      }
+      const [target, ...others] = open as [Unlocked, ...Unlocked[]];
+      const name = target.kept.name ?? this.app.vault.getName();
+      const into = { cloud: new Cloud(this.transport(target.place)), vault: await openVault(target.key) };
+      const way: Way = { ...target.place, dataKey: toBase64(target.key), setup: target.setup!, name };
+      // What it led to must be gone, or it would not be offered here.
+      if (target.moved !== null) await into.cloud.call("move", { to: null, seq: null });
+      for (const other of others) {
+        current = other.kept.name ?? t.unnamed(other.kept.script);
+        const from = { cloud: new Cloud(this.transport(other.place)), vault: await openVault(other.key) };
+        await putInto(into, from, this.device, way, Date.now, (done, of) => say(t.mergeStep(current, done, of)));
+        await session.label(other.kept, { into: target.kept.url }, PROGRAM);
+      }
+      if (target.kept.name === null || target.kept.into !== null) await session.label(target.kept, { name, into: null }, PROGRAM);
+      say(t.mergeSending);
+      if (!this.connected) await this.begin(target.place, { setup: target.setup!, dataKey: target.key });
+      await this.sync();
+      return null;
+    } catch (e) {
+      if (e instanceof Damaged) return t.mergeTrouble(current, `${e.path}: ${reason(e.message)}`);
+      if (e instanceof Offline) return t.mergeOffline;
+      return e instanceof Restless ? t.mergeTrouble(current, t.mergeBusy) : explain(e);
+    }
+  }
+
+  /** The vault of this device was put into another one, by this or another device: go there, with all notes. */
+  private async follow(engine: Engine, { url, token, dataKey, setup, name }: Way): Promise<void> {
+    if (this.isAsking) return; // the button was pressed again meanwhile
+    this.isAsking = true;
+    if (!this.newKeys.has(token)) this.newKeys.set(token, Date.now()); // another device may have made it just now
+    let vaultId: string | null = null;
+    try {
+      ({ vaultId } = await this.hello(new Cloud(this.transport({ url, token })), NEW_KEY));
+    } catch (e) {
+      if (!(e instanceof CloudError) || (e.status !== 404 && e.status !== 401)) throw e;
+    } finally {
+      this.isAsking = false;
+    }
+    if (engine !== this.engine) return;
+    if (vaultId === null) {
+      // That one was deleted since. This one still has its notes, so this device goes on here.
+      engine.stays = true;
+      new Notice(t.stays, 0);
+      return this.sync();
+    }
+    await engine.bequeath(vaultId);
+    await this.disconnect();
+    await this.begin({ url, token }, { setup, dataKey: fromBase64(dataKey) });
+    new Notice(t.followed(name), 0);
+    if (!this.auto) await this.sync(); // otherwise it has begun already
+  }
+  private isAsking = false;
 
   async remove(session: Session, kept: Kept): Promise<void> {
     await session.remove(kept);
@@ -366,9 +468,7 @@ export default class SimpleSync extends Plugin {
       }
       return;
     }
-    // The name is kept per device, never inside the notes folder, which another tool may copy.
-    let device = this.app.loadLocalStorage("antist-simple-sync-device") as string | null;
-    if (device === null) this.app.saveLocalStorage("antist-simple-sync-device", (device = newId()));
+    const { device } = this;
     const vault = await openVault(fromBase64(connection.dataKey));
     let state: State & { close(): void };
     try {
@@ -387,6 +487,13 @@ export default class SimpleSync extends Plugin {
     // If this fails, for example because a file is locked, every sync tries it again first.
     await engine.recover().catch((e) => console.error("[antist-simple-sync]", e));
     if (engine === this.engine) await this.syncIfAuto();
+  }
+
+  /** A name that is kept per device, never inside the notes folder, which another tool may copy. */
+  private get device(): string {
+    let device = this.app.loadLocalStorage("antist-simple-sync-device") as string | null;
+    if (device === null) this.app.saveLocalStorage("antist-simple-sync-device", (device = newId()));
+    return device;
   }
 
   private watching = false;
@@ -425,6 +532,7 @@ export default class SimpleSync extends Plugin {
   // -------------------------------------------------------------- syncing
 
   private stuckFor = 0;
+  private isLate = false;
   private lastActivity = -1;
   private retries = 0;
 
@@ -558,6 +666,15 @@ export default class SimpleSync extends Plugin {
       if (engine !== this.engine) return;
       this.syncedAt = 0;
       if (e instanceof MemoryLost && (await this.reloadOnce())) return;
+      if (e instanceof MovedAway) {
+        const problem = await this.follow(engine, e.to as Way).then(() => null, (error: unknown) => error);
+        return problem === null || engine !== this.engine ? undefined : this.problem(explain(problem), byHand);
+      }
+      // Given up at this very moment: the next sync reads where to go.
+      if (e instanceof CloudError && e.status === 409 && !this.isLate) {
+        this.isLate = true;
+        return await this.sync(byHand).finally(() => (this.isLate = false));
+      }
       const isOld = this.connection()?.claim === undefined;
       const hit = isOld || limitOf(e) !== "maybe" ? this.limits.hit(e, Date.now()) : null;
       if (hit !== null) return this.limited(limitText(hit), hit.isNew, byHand);
@@ -676,7 +793,26 @@ export default class SimpleSync extends Plugin {
     this.onStatus();
   }
 
-  private transport({ url, token }: { url: string; token: string }): Transport {
+  /** Keys that were made, or heard of, a moment ago. */
+  private readonly newKeys = new Map<string, number>();
+  private isNew({ token }: Place): boolean {
+    return Math.abs(Date.now() - (this.newKeys.get(token) ?? -Infinity)) < SETTLING; // the clock may be put back
+  }
+
+  private transport(place: Place): Transport {
+    const ask = this.ask(place);
+    return async (op, body) => {
+      for (;;) {
+        const reply = await ask(op, body);
+        // Or the program that came with the key has not arrived everywhere, and an older one does not know what is asked.
+        const isEarly = reply.status === 401 || (reply.status === 500 && /^unknown operation/.test(new TextDecoder().decode(reply.body)));
+        if (!isEarly || !this.isNew(place)) return reply;
+        await new Promise((go) => window.setTimeout(go, 1000));
+      }
+    };
+  }
+
+  private ask({ url, token }: Place): Transport {
     return async (op, body) => {
       const large = op === "get" ? 1 : body.length / MESSAGE_SIZE;
       return inTime(TIMEOUT + TIMEOUT_LARGE * large, requestUrl({
@@ -688,6 +824,13 @@ export default class SimpleSync extends Plugin {
       }));
     };
   }
+}
+
+/** Whether the way from one vault to the next leads back to where it began. */
+export function isRound(url: string, ways: ReadonlyMap<string, string>): boolean {
+  let at = ways.get(url);
+  for (let i = 0; at !== undefined && at !== url && i <= ways.size; i++) at = ways.get(at);
+  return at === url;
 }
 
 /** What a link says, whether all of it was pasted or only what comes after `code=`. Null if it is incomplete. */

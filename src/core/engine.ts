@@ -4,13 +4,15 @@
 // first, and `base` only moves forward after the note on this device really has that content. So a
 // stop at any point leaves a state from which the next sync carries on.
 import { type Cloud, CloudError, Offline } from "./cloud.ts";
+import { download, historyLabel, listVault, nextGroup, sealContent } from "./content.ts";
 import { hash, KeyChanged, newId, normalPath, portableName, type Vault } from "./crypto.ts";
 import { kept } from "./diff.ts";
 import type { Lost } from "./merge.ts";
 import { isText, resolveFile, sameBytes } from "./resolve.ts";
 import type { Change, Entry, Sent, State, Unfinished, Version } from "./state.ts";
+import type { Signpost } from "./unite.ts";
 import {
-  type Bytes, type CommitResult, HISTORY_PAGE, MESSAGE_ITEMS, MESSAGE_SIZE, PART_SIZE, revOf, type Setup, type WireCommit, type WireHistory,
+  type Bytes, type CommitResult, HISTORY_PAGE, MESSAGE_ITEMS, MESSAGE_SIZE, revOf, type Setup, type WireCommit, type WireHistory,
 } from "./wire.ts";
 
 export interface LocalFile { path: string; mtime: number; size: number }
@@ -53,6 +55,15 @@ export interface Report {
 }
 export interface Held { id: string; path: string }
 
+/** The notes of this vault were put into another one, and go on there. */
+export class MovedAway extends Error {
+  readonly to: unknown;
+  constructor(to: unknown) {
+    super("the notes of this vault are in another one now");
+    this.to = to;
+  }
+}
+
 const MAX_PASSES = 6;
 const MAX_FILE = 100_000_000;
 /** A note gets such a name for a moment while two notes swap theirs. */
@@ -69,6 +80,10 @@ class Stopped extends Error {}
 /** This note has to wait for the next sync. */
 class Later extends Error {}
 
+/** From which vault to which one a device is going over, and which note here is which one there, if it is another. */
+interface Inherited { from: string; to: string; table: Table }
+/** `later` are notes that were changed after the vault was given up, by a device that could not go over then. */
+interface Table { pairs: [here: string, there: string][]; later: string[] }
 /** `gone`: a note that was remembered at the new place, and must have been deleted before. */
 interface Rename { id: string; from: string; to: string; gone: string | undefined }
 interface Upload { entry: Entry; file: LocalFile; data: Uint8Array | null; hash: string; deletion: string | undefined }
@@ -113,6 +128,10 @@ export class Engine {
   private comparedAt = -Infinity;
   /** Goes up with every step. If it stands still for long, something never answered. */
   activity = 0;
+  /** The vault that its notes were put into is gone, so this device goes on here. Asked again after a restart. */
+  stays = false;
+  /** For going over to the other vault. Null until everything that is known here is complete. */
+  private table: Table | null = null;
   private confirmed = new Set<string>();
 
   private report!: Report;
@@ -221,6 +240,14 @@ export class Engine {
       next = page.next;
     }
     return [...batch.values()];
+  }
+
+  /**
+   * After `MovedAway`: this device goes over to the vault with this id. What it knows about its notes stays
+   * true there, because that vault has everything this one had: see `comeOver`.
+   */
+  async bequeath(to: string): Promise<void> {
+    await this.state.save({ values: { inherit: this.table === null ? null : { from: await this.state.value<string>("vaultId"), to, table: this.table } } });
   }
 
   // -------------------------------------------------------------- one sync
@@ -370,19 +397,34 @@ export class Engine {
     // An emptied cloud gets the same key again, so that the password keeps opening everything.
     const setup = hello.setup ?? (await this.cloud.call("setup", { setup: this.setup })).header.setup;
     if (setup.wrappedKey !== this.setup.wrappedKey) throw new KeyChanged("the cloud was set up anew");
-    const known = await this.state.value<string>("vaultId");
-    if (known !== hello.vaultId || !hello.known) {
+    let known = await this.state.value<string>("vaultId");
+    let isKnown = hello.known;
+    const inherit = await this.state.value<Inherited | null>("inherit");
+    if (inherit && known !== undefined && inherit.from === known && inherit.to === hello.vaultId) {
+      await this.comeOver(inherit);
+      [known, isKnown] = [hello.vaultId, true]; // maybe only to go on from here, if this one was given up as well
+    }
+    const moved = hello.moved && !this.stays ? await this.vault.openJson<Signpost>("moved", hello.moved).catch(() => null) : null;
+    if (moved !== null) {
+      // Nothing can be changed here any more, but what was must be known before this device leaves.
+      if (known === hello.vaultId && isKnown) {
+        await this.askAboutSent();
+        await this.applyRenames();
+        if (hello.seq > this.lastSeq) await this.fetchChanges(this.lastSeq);
+        const map = (await this.download([moved.map])).get(moved.map.blob);
+        const pairs = map ? (JSON.parse(new TextDecoder().decode(map)) as Table["pairs"]) : [];
+        this.table = { pairs, later: hello.seq > moved.seq ? [...(await listVault(this.cloud, this.vault, () => this.checkStopped(), moved.seq)).all.keys()] : [] };
+      }
+      throw new MovedAway(moved.to);
+    }
+    if (known !== hello.vaultId || !isKnown) {
       // Another cloud, or one put back to an earlier state. Notes missing there must not count as
       // deleted, and nothing known about its versions holds any more: start over.
       await this.state.save({ reset: true, values: { vaultId: hello.vaultId } });
       this.entries.clear();
       await this.load();
     }
-    if (this.sent !== null) {
-      const { results } = (await this.cloud.call("outcome", { id: this.sent.id })).header;
-      if (results !== null) await this.accept(this.sent, results);
-      else await this.forgetSent();
-    }
+    await this.askAboutSent();
     await this.keepUnfinished();
     // Refused again although everything new was fetched: what is remembered here must be wrong
     // somewhere. Comparing with the whole list puts it right.
@@ -395,6 +437,97 @@ export class Engine {
     for (const id of Object.keys(this.unreadable)) {
       this.report.errors.push({ path: this.entries.get(id)?.base?.path ?? "?", message: "the cloud has a version that cannot be opened" });
     }
+  }
+
+  private async askAboutSent(): Promise<void> {
+    if (this.sent === null) return;
+    const { results } = (await this.cloud.call("outcome", { id: this.sent.id })).header;
+    if (results !== null) await this.accept(this.sent, results);
+    else await this.forgetSent();
+  }
+
+  /**
+   * From the vault this device was in to the one that its notes were put into. For every note, the version
+   * both sides last agreed on comes along. So edits made here since then are still merged like any others,
+   * and a note that was renamed or deleted meanwhile is not taken for a new one.
+   */
+  private async comeOver({ to: vaultId, table }: Inherited): Promise<void> {
+    const { all, unreadable, seq, mark } = await listVault(this.cloud, this.vault, () => this.checkStopped());
+    const places = new Map([...all].flatMap(([id, v]) => (v.deleted ? [] : [[normalPath(v.path), id] as const])));
+    const mine = [...this.entries.values()].filter((e) => e.base !== null && !e.base.deleted);
+    const last = (e: Entry) => e.remote ?? e.base!;
+
+    const partner = new Map<Entry, string>();
+    const taken = new Set<string>();
+    const pair = (e: Entry, id: string | undefined) => {
+      if (id === undefined || taken.has(id)) return;
+      partner.set(e, id);
+      taken.add(id);
+    };
+    const known = new Map(table.pairs);
+    const later = new Set(table.later);
+    for (const e of mine) {
+      const id = known.get(e.id) ?? e.id;
+      if (all.has(id)) pair(e, id);
+    }
+    // One that was deleted in the old vault, while the other one had its own.
+    for (const e of mine) if (!partner.has(e)) pair(e, places.get(normalPath(e.base!.path)));
+
+    const put: Entry[] = [];
+    const ids = new Map<string, string>();
+    const forgotten = new Set<string>();
+    for (const e of mine) {
+      const id = partner.get(e) ?? e.id;
+      // Deleted in the old vault before its notes were put together, and not in the other one either.
+      const isGone = !partner.has(e) && last(e).deleted;
+      if (!partner.has(e) && !isGone) continue; // what is here is new there
+      const there: Version = isGone ? { ...last(e), rev: "" } : all.get(id)!;
+      const { keptRev: _, ...kept } = e;
+      ids.set(e.id, id);
+      if (later.has(e.id)) {
+        // The other vault never saw this version, so there is none that both had: the later one will stay, and
+        // the other one goes into the history there.
+        forgotten.add(id);
+        this.notYet.add(normalPath(there.path));
+        put.push({ ...kept, id, base: null, remote: there, stat: null });
+        continue;
+      }
+      const isSame = !there.deleted && there.hash === e.base!.hash;
+      // Under another name there, because it had one when the vaults were put together. If it was deleted here,
+      // that is no reason to bring it back.
+      const isGoneHere = isSame && !samePath(there.path, e.base!.path) && (e.localPath === null || (await this.local.stat(e.localPath)) === null);
+      const isAgreed = isGoneHere || (isSame && e.localPath !== null && samePath(there.path, e.base!.path));
+      put.push(isAgreed ? { ...kept, id, base: there, remote: null } : { ...kept, id, remote: there });
+    }
+    for (const [id, v] of all) if (!v.deleted && !taken.has(id)) put.push({ id, localPath: null, base: null, remote: v, stat: null });
+
+    // The texts first and a few at a time, because all together may not fit into a phone's memory. Until
+    // the one step below, nothing looks at them.
+    const moving = [...ids].filter(([from, to]) => from !== to || forgotten.has(to));
+    for (let i = 0; i < moving.length; i += 50) {
+      this.checkStopped();
+      const texts = await Promise.all(moving.slice(i, i + 50).map(async ([from, to]) => [to, forgotten.has(to) ? null : await this.state.text(from)] as [string, Uint8Array | null]));
+      await this.state.save({ texts });
+    }
+    const before = [...this.entries.keys()];
+    const values = { vaultId, seq, mark, unreadable, settledOnce: this.settledOnce, notYet: [...this.notYet] };
+    await this.state.save({ reset: "notes", put, values: { ...values, deletedHere: this.renumbered(ids).deletedHere, renames: this.renumbered(ids).renames } });
+    // In one go, because a person may be renaming or deleting notes at this very moment.
+    this.entries = new Map(put.map((e) => [e.id, e]));
+    const noted = this.renumbered(ids);
+    this.renames = noted.renames;
+    this.deletedHere = new Map(noted.deletedHere);
+    [this.lastSeq, this.mark, this.own, this.sent, this.unreadable, this.waitingSince] = [seq, mark, null, null, unreadable, {}];
+    await this.state.save({ drop: before.filter((id) => !this.entries.has(id)), values: { deletedHere: [...this.deletedHere] } });
+    await this.saveRenames();
+  }
+
+  /** What a person did that is not worked in yet, with the ids that the notes have in the other vault. */
+  private renumbered(ids: Map<string, string>): { renames: Rename[]; deletedHere: [string, string][] } {
+    return {
+      renames: this.renames.map((r) => ({ ...r, id: ids.get(r.id) ?? r.id, gone: r.gone && (ids.get(r.gone) ?? r.gone) })),
+      deletedHere: [...this.deletedHere].map(([id, deletion]) => [ids.get(id) ?? id, deletion]),
+    };
   }
 
   private async fetchChanges(since: number): Promise<void> {
@@ -914,12 +1047,7 @@ export class Engine {
 
   private async fetchAndSettle(list: Entry[], files: Map<string, LocalFile>): Promise<void> {
     while (list.length > 0) {
-      const group: Entry[] = [];
-      let size = 0;
-      while (list.length > 0 && group.length < MESSAGE_ITEMS && (group.length === 0 || size + list[0]!.remote!.size <= MESSAGE_SIZE)) {
-        size += list[0]!.remote!.size;
-        group.push(list.shift()!);
-      }
+      const group = nextGroup(list, (e) => e.remote!.size);
       const contents = await this.download(group.map((e) => e.remote!));
       const apply = async (e: Entry) => {
         this.checkStopped();
@@ -1070,56 +1198,24 @@ export class Engine {
     const label = await this.historyLabel(about);
     if (stored !== undefined && stored.blob !== null) {
       const item: WireHistory = { ...label, blob: stored.blob, parts: stored.parts };
-      if ((await this.cloud.call("history", { items: [item] })).header.missing.length === 0) return;
+      if ((await this.cloud.call("history", { items: [item], stay: this.stays })).header.missing.length === 0) return;
     }
     const { blob, parts, inline } = await this.sealContent(data);
-    const { header } = await this.cloud.call("history", { items: [{ ...label, blob, parts }] }, inline);
+    const { header } = await this.cloud.call("history", { items: [{ ...label, blob, parts }], stay: this.stays }, inline);
     if (header.missing.length > 0) throw new Offline("the history did not arrive completely");
   }
 
-  /** The same version is listed once a day, however often it comes up. */
-  private async historyLabel(about: HistoryMeta): Promise<{ id: string; meta: string; temporary: boolean }> {
-    const day = Math.floor((this.clock() + this.cloud.offset) / (24 * HOUR));
-    const id = await this.vault.pathKey(`history\n${about.path}\n${about.hash}\n${day}\n${about.lost.length > 0}`);
-    return { id, meta: await this.vault.sealJson(`history:${id}`, about), temporary: about.reason === "earlier" };
+  private historyLabel(about: HistoryMeta): Promise<{ id: string; meta: string; temporary: boolean }> {
+    return historyLabel(this.vault, about, this.clock() + this.cloud.offset);
   }
 
-  private async sealContent(data: Uint8Array): Promise<{ blob: string; parts: number; inline: Bytes[] }> {
-    const blob = newId();
-    const sealed = await this.vault.seal(`blob:${blob}`, data);
-    if (sealed.length <= PART_SIZE) return { blob, parts: 1, inline: [{ id: blob, data: sealed }] };
-    let parts = 0;
-    for (let at = 0; at < sealed.length; at += PART_SIZE) {
-      this.checkStopped();
-      await this.cloud.call("put", { part: parts++ }, [{ id: blob, data: sealed.subarray(at, at + PART_SIZE) }]);
-    }
-    return { blob, parts, inline: [] };
+  private sealContent(data: Uint8Array): Promise<{ blob: string; parts: number; inline: Bytes[] }> {
+    return sealContent(this.cloud, this.vault, data, () => this.checkStopped());
   }
 
   /** Content by blob. Not in the result: no longer in the cloud. Null: there, but damaged. */
-  private async download(versions: { blob: string | null; parts: number }[]): Promise<Map<string, Uint8Array | null>> {
-    const out = new Map<string, Uint8Array | null>();
-    let wanted = versions.flatMap(({ blob, parts }) => Array.from({ length: parts }, (_, part) => ({ id: blob!, part })));
-    const pieces = new Map<string, Uint8Array[]>();
-    while (wanted.length > 0) {
-      this.activity++;
-      const { header, blobs } = await this.cloud.call("get", { blobs: wanted.slice(0, MESSAGE_ITEMS) });
-      if (blobs.length === 0 && header.missing.length === 0) throw new Offline("the cloud sent nothing");
-      blobs.forEach(({ id, data }) => pieces.set(id, [...(pieces.get(id) ?? []), data]));
-      const missing = new Set(header.missing);
-      const got = blobs.length + wanted.slice(0, MESSAGE_ITEMS).filter((w) => missing.has(w.id)).length;
-      wanted = wanted.slice(got).filter((w) => !missing.has(w.id));
-      for (const id of missing) pieces.delete(id);
-    }
-    for (const { blob, parts } of versions) {
-      const list = pieces.get(blob!);
-      if (list?.length !== parts) continue;
-      const whole = new Uint8Array(list.reduce((n, p) => n + p.length, 0));
-      list.reduce((at, p) => (whole.set(p, at), at + p.length), 0);
-      pieces.delete(blob!);
-      out.set(blob!, await this.vault.open(`blob:${blob}`, whole).catch(() => null));
-    }
-    return out;
+  private download(versions: { blob: string | null; parts: number }[]): Promise<Map<string, Uint8Array | null>> {
+    return download(this.cloud, this.vault, versions, () => this.activity++);
   }
 
   /** Uploads this device's version if it differs from what the cloud has. */
@@ -1185,7 +1281,7 @@ export class Engine {
       const base = e.base;
       const meta: Meta = { path: file.path, hash: h, size: data?.length ?? 0, editedAt: this.editedAt(file), ctime: base?.ctime ?? this.editedAt(file) };
       const item: WireCommit = {
-        id: e.id, expect: base?.rev ?? null, pathKey: await this.vault.pathKey(file.path),
+        id: e.id, expect: base?.rev || null, pathKey: await this.vault.pathKey(file.path),
         meta: await this.vault.sealJson(`meta:${e.id}`, meta), blob: null, parts: 0, deleted: data === null,
       };
       if (data !== null && (base === null || base.deleted || h !== base.hash)) {
@@ -1210,7 +1306,7 @@ export class Engine {
     this.sent = sent;
     this.uploads = [];
     this.uploadSize = 0;
-    const { header } = await this.cloud.call("commit", { id: sent.id, items }, inline);
+    const { header } = await this.cloud.call("commit", { id: sent.id, items, stay: this.stays }, inline);
     await this.accept(sent, header.results);
   }
 

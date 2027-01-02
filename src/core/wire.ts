@@ -47,15 +47,23 @@ export interface WireHistoryRow { n: number; at: number; id: string; meta: strin
 
 export interface Requests {
   /** `marks` are commits the device relies on; `known` is false if this cloud never saw one of them. */
-  hello: [{ marks: string[] }, { setup: Setup | null; seq: number; vaultId: string; known: boolean; notes: number }];
+  /** `moved`, if its notes were put into another vault, says where; only its own devices can read that. */
+  hello: [{ marks: string[] }, { setup: Setup | null; seq: number; vaultId: string; known: boolean; notes: number; moved?: string | null }];
+  /** Only if nothing was changed since `seq`. From then on nothing can be, without `stay`. Null takes it back. `blob` is content to be kept with it. */
+  move: [{ to: string | null; seq: number | null; blob?: string }, { ok: boolean }];
+  /**
+   * Another vault is being put into this one, by `by`, for so many milliseconds: meanwhile this one cannot be
+   * given up itself. Two vaults that lead to each other would lock everybody out. Zero ends it.
+   */
+  hold: [{ by: string; for: number }, { ok: boolean }];
   setup: [{ setup: Setup }, { setup: Setup }];
   changes: [{ since: number }, { entries: WireEntry[]; seq: number; mark: string | null; more: boolean }];
   put: [{ part: number }, Record<string, never>];
   /** Sending the same commit again has no effect and gives the same answer. */
-  commit: [{ id: string; items: WireCommit[] }, { results: CommitResult[] }];
+  commit: [{ id: string; items: WireCommit[]; stay?: boolean }, { results: CommitResult[] }];
   /** What became of a commit whose answer was lost. Null: it never arrived, and never will count. */
   outcome: [{ id: string }, { results: CommitResult[] | null }];
-  history: [{ items: WireHistory[] }, { missing: string[] }];
+  history: [{ items: WireHistory[]; stay?: boolean }, { missing: string[] }];
   get: [{ blobs: { id: string; part: number }[] }, { missing: string[] }];
   historyList: [{ before: number }, { rows: WireHistoryRow[] }];
 }

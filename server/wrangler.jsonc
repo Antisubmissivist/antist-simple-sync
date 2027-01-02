@@ -4,7 +4,7 @@
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
   // Goes up whenever the program changes, so that a device never replaces it with an older one.
-  "vars": { "VERSION": "2" },
+  "vars": { "VERSION": "3" },
   "keep_vars": true,
   "durable_objects": { "bindings": [{ "name": "VAULT", "class_name": "VaultObject" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["VaultObject"] }]

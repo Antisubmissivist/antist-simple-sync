@@ -21,6 +21,9 @@ const SNAPSHOT_FOR = 90 * DAY;
 type Handler<K extends Op> = (header: Requests[K][0], blobs: Bytes[]) => Requests[K][1] | Message<Requests[K][1]>;
 interface EntryRow { id: string; seq: number; rev: string; pathKey: string; meta: string; blob: string | null; parts: number; deleted: number }
 
+/** Answered with the status 409. */
+export class Moved extends Error {}
+
 export class Store {
   private readonly sql: Sql;
   private readonly now: () => number;
@@ -61,7 +64,23 @@ export class Store {
     hello: ({ marks }) => {
       const setup = this.get("setup");
       const known = marks.every((id) => this.sql.run("SELECT 1 FROM done WHERE id = ? AND seq IS NOT NULL", id).length > 0);
-      return { setup: setup === null ? null : (JSON.parse(setup) as Setup), seq: this.seq(), vaultId: this.get("vaultId")!, known, notes: Number(this.get("notes") ?? 0) };
+      return { setup: setup === null ? null : (JSON.parse(setup) as Setup), seq: this.seq(), vaultId: this.get("vaultId")!, known, notes: Number(this.get("notes") ?? 0), moved: this.get("moved") };
+    },
+
+    move: ({ to, seq, blob }, blobs) => {
+      if ((seq !== null && seq !== this.seq()) || (to !== null && this.holder() !== null)) return { ok: false };
+      this.saveBlobs(blobs);
+      if (blob !== undefined) this.sql.run("DELETE FROM staged WHERE blob = ?", blob);
+      if (to === null) this.sql.run("DELETE FROM kv WHERE key = 'moved'");
+      else this.sql.run("INSERT OR REPLACE INTO kv VALUES ('moved', ?)", to);
+      return { ok: true };
+    },
+
+    hold: ({ by, for: time }) => {
+      const holder = this.holder();
+      if (this.get("moved") !== null || (holder !== null && holder !== by)) return { ok: false };
+      this.sql.run("INSERT OR REPLACE INTO kv VALUES ('held', ?)", JSON.stringify({ by, until: this.now() + time }));
+      return { ok: true };
     },
 
     // The first device wins. A second one gets the existing setup back and must unlock that.
@@ -88,9 +107,10 @@ export class Store {
       return {};
     },
 
-    commit: ({ id, items }, blobs) => {
+    commit: ({ id, items, stay }, blobs) => {
       const before = this.outcome(id);
       if (before !== null) return { results: before.length > 0 ? before : items.map(() => ({ ok: false, reason: "cancelled" })) };
+      this.refuseIfMoved(stay);
       this.saveBlobs(blobs);
       const results = this.commit(id, items);
       const last = results.reduce<number | null>((n, r) => (r.ok ? r.seq : n), null);
@@ -113,7 +133,8 @@ export class Store {
       return { results: results !== null && results.length > 0 ? results : null };
     },
 
-    history: ({ items }, blobs) => {
+    history: ({ items, stay }, blobs) => {
+      this.refuseIfMoved(stay);
       this.saveBlobs(blobs);
       const missing: string[] = [];
       for (const item of items) {
@@ -149,6 +170,16 @@ export class Store {
       rows: this.sql.run<WireHistoryRow>("SELECT n, id, at, meta, blob, parts FROM history WHERE n < ? ORDER BY n DESC LIMIT ?", before, HISTORY_PAGE),
     }),
   };
+
+  private holder(): string | null {
+    const held = JSON.parse(this.get("held") ?? "null") as { by: string; until: number } | null;
+    return held !== null && held.until > this.now() ? held.by : null;
+  }
+
+  /** A device that does not know better must not go on here alone, while all others are in the other vault. */
+  private refuseIfMoved(stay = false): void {
+    if (!stay && this.get("moved") !== null) throw new Moved("these notes are in another vault now");
+  }
 
   private outcome(id: string): CommitResult[] | null {
     const row = this.sql.run<{ results: string }>("SELECT results FROM done WHERE id = ?", id)[0];

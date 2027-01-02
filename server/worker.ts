@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { type Message, pack, unpack } from "../src/core/wire.ts";
-import { type Sql, Store } from "./store.ts";
+import { Moved, type Sql, Store } from "./store.ts";
 
 /** Besides `ACCESS_TOKEN`, every device that joined by signing in has a key of its own, `ACCESS_TOKEN_...`. */
 interface Env { VAULT: DurableObjectNamespace<VaultObject>; ACCESS_TOKEN: string }
@@ -64,6 +64,7 @@ export class VaultObject extends DurableObject<Env> {
         headers: { "content-type": "application/octet-stream", "x-now": String(Date.now()) },
       });
     } catch (e) {
+      if (e instanceof Moved) return new Response(e.message, { status: 409 });
       console.error(op, e);
       return new Response(e instanceof Error ? e.message : "failed", { status: 500 });
     }

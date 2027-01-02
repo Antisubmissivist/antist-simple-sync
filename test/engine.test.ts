@@ -388,8 +388,11 @@ test("no request makes the cloud look through all notes, versions or contents", 
   w.time += 100 * 24 * 3600_000; // old versions run out
   await settle(w, a, b);
   await a.engine.history();
+  w.server.handle("move", { header: { to: "x", seq: 0 }, blobs: [] });
+  w.server.handle("move", { header: { to: null, seq: null }, blobs: [] });
+  w.server.handle("hold", { header: { by: "x", for: 0 }, blobs: [] });
 
-  assert.deepEqual([...ops].sort(), ["changes", "commit", "get", "hello", "history", "historyList", "outcome", "put", "setup"]);
+  assert.deepEqual([...ops].sort(), ["changes", "commit", "get", "hello", "history", "historyList", "hold", "move", "outcome", "put", "setup"]);
   for (const [query, params] of asked) {
     if (query.startsWith("CREATE")) continue;
     for (const { detail } of sql.run<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...params)) {

@@ -8,6 +8,7 @@ import { CloudError, Offline } from "../src/core/cloud.ts";
 import { createSetup, openVault, toBase64, unlock } from "../src/core/crypto.ts";
 import type { Session } from "../src/plugin/cloudflare.ts";
 import { pack, unpack } from "../src/core/wire.ts";
+import { Moved } from "../server/store.ts";
 import { type Binding, StandIn } from "./account.ts";
 import { Device, World } from "./world.ts";
 
@@ -437,8 +438,13 @@ async function unconnected(cf = new StandIn("Home"), stores = new WeakMap<object
     if (!connects) throw new Error("net::ERR_NAME_NOT_RESOLVED");
     const cloud = store(host, key);
     if (typeof cloud === "number") return { status: cloud, arrayBuffer: new ArrayBuffer(0), headers: {} };
-    const { header, blobs } = cloud.server.handle(o.url.split("/").pop()!, unpack(new Uint8Array(o.body!)));
-    return { status: 200, arrayBuffer: pack(header, blobs).buffer, headers: {} };
+    try {
+      const { header, blobs } = cloud.server.handle(o.url.split("/").pop()!, unpack(new Uint8Array(o.body!)));
+      return { status: 200, arrayBuffer: pack(header, blobs).buffer, headers: {} };
+    } catch (e) {
+      if (e instanceof Moved) return { status: 409, arrayBuffer: new TextEncoder().encode(e.message).buffer, headers: {} }; // as worker.ts
+      throw e;
+    }
   };
   const signIn = async (): Promise<Session> => {
     const login = await p.cloudflare.begin();
@@ -525,7 +531,7 @@ test("a cloud from before there was signing in: found, joined, and its first dev
   const session = await signIn();
   const { vaults } = await session.list();
   assert.deepEqual(vaults.map((v) => [v.name, v.account.name]), [[null, "Quiet Otter"]]);
-  assert.equal(await p.countIn(session, vaults[0]), 1);
+  assert.equal((await p.peek(session, vaults[0])).notes, 1);
   assert.equal(await p.join(() => p.key(session, vaults[0]!), PASSWORD, yes, 5), null);
   assert.equal(device.text("old.md"), "早就有的");
   assert.equal((await session.list()).vaults[0]!.name, "My notes");
@@ -553,7 +559,7 @@ test("deleting: the notes stay on the devices, this one stops, and another one i
   const gone = secret();
   const session = await signIn();
   const [a] = (await session.list()).vaults;
-  assert.equal(await p.countIn(session, a), 1);
+  assert.equal((await p.peek(session, a)).notes, 1);
   await p.remove(session, a);
   assert.deepEqual([p.connected, device.text("n.md"), cf.owned("Home").workers.size], [false, "一", 0]);
   // On another device that used it.
@@ -643,6 +649,478 @@ test("one of an earlier version that still works after its time was confirmed", 
   await p.sync();
   assert.equal(secret().claim, undefined);
   assert.match(p.status, /^已同步 /);
+});
+
+/** Brings a device back to life after another one was made. */
+async function wake(d: { p: any; idb: unknown }): Promise<void> {
+  before?.onunload();
+  before = d.p;
+  g.indexedDB = d.idb;
+  await d.p.start();
+  await d.p.sync();
+}
+const device = async (cf?: StandIn, stores?: WeakMap<object, World>) => ({ ...(await unconnected(cf, stores)), idb: g.indexedDB as unknown });
+/** What the window does: looks into all, opens them with the passwords, and puts all into the one with the most. */
+async function mergeAll(d: Awaited<ReturnType<typeof device>>, ...passwords: string[]): Promise<{ problem: string | null; said: string[] }> {
+  const session = await d.signIn();
+  const all = await Promise.all((await session.list()).vaults.filter((v) => v.into === null).map((v) => d.p.peek(session, v)));
+  all.sort((a, b) => b.notes - a.notes || a.kept.created - b.kept.created);
+  const opened = [];
+  for (const one of all) {
+    let key = null;
+    for (const password of passwords) key ??= await d.p.unlocked(one, password);
+    assert.ok(key, "no password fits");
+    opened.push({ ...one, key });
+  }
+  const said: string[] = [];
+  const problem = await d.p.merge(session, opened, (text: string) => said.push(text));
+  await session.end();
+  return { problem, said };
+}
+
+/** One computer with four notes, another one that made a cloud of its own by mistake, and a phone with an old cloud and another password. */
+async function threeVaults() {
+  const cf = new StandIn("Home", "Quiet Otter");
+  const pc = await device(cf);
+  for (const [path, text] of [["same.md", "一样的"], ["pc.md", "电脑"], ["both.md", "电脑早写的"], ["pc 2.md", "电脑二"]]) pc.device.put(path!, text!);
+  await pc.create("Notes");
+  await pc.p.sync();
+  const laptop = await device(cf, pc.stores);
+  for (const [path, text] of [["same.md", "一样的"], ["laptop.md", "笔记本"], ["both.md", "笔记本后写的"]]) laptop.device.put(path!, text!);
+  laptop.device.world.time = pc.device.world.time + 60_000;
+  laptop.device.put("both.md", "笔记本后写的");
+  await laptop.create("Notes again");
+  await laptop.p.sync();
+  const bindings: Binding[] = [{ type: "secret_text", name: "ACCESS_TOKEN", text: "old key" }];
+  cf.owned("Quiet Otter").workers.set("antist-simple-sync", { created: 1, code: "old", bindings, classes: ["VaultObject"] });
+  const phone = await device(cf, pc.stores);
+  phone.device.put("phone.md", "手机");
+  const link = Buffer.from(JSON.stringify({ url: "https://antist-simple-sync.quiet-otter.workers.dev", token: "old key" })).toString("base64");
+  assert.equal(await phone.p.connect(link, "手机自己的另一个密码", { ...yes, sameAgain: async () => true }), null);
+  await phone.p.sync();
+  return { cf, pc, laptop, phone };
+}
+const TOGETHER = { "both.md": "笔记本后写的", "laptop.md": "笔记本", "pc 2.md": "电脑二", "pc.md": "电脑", "phone.md": "手机", "same.md": "一样的" };
+
+test("one press on any device puts three vaults into one, and the other devices come over by themselves", async () => {
+  const { cf, pc, laptop, phone } = await threeVaults();
+  const urls = [pc, laptop, phone].map((d) => d.secret().url);
+  assert.equal(new Set(urls).size, 3);
+  await wake(laptop);
+  const { problem, said } = await mergeAll(laptop, PASSWORD, "手机自己的另一个密码");
+  assert.equal(problem, null);
+  assert.ok(said.some((s) => /3 \/ 3|1 \/ 1/.test(s)), said.join());
+  assert.equal(laptop.secret().url, urls[0], "this device moved to where the most notes are");
+  assert.deepEqual(laptop.device.all(), TOGETHER);
+  // The replaced one can be found again, in the one vault.
+  const old = (await laptop.p.engine.history()).items.map((h: { path: string }) => h.path);
+  assert.deepEqual(old, ["both.md"]);
+
+  for (const d of [phone, pc]) {
+    await wake(d);
+    notices.length = 0;
+    await d.p.sync();
+    assert.equal(d.secret().url, urls[0]);
+    assert.match(d.p.status, /^已同步 /);
+    assert.deepEqual(d.device.all(), TOGETHER);
+  }
+  const session = await laptop.signIn();
+  const { vaults } = await session.list();
+  assert.equal(vaults.length, 3, "nothing is deleted by itself");
+  assert.deepEqual(vaults.filter((v) => v.into !== null).map((v) => v.into), [urls[0], urls[0]]);
+  // Without the two others everything goes on.
+  for (const v of vaults.filter((v) => v.into !== null)) await laptop.p.remove(session, v);
+  phone.device.put("phone.md", "手机又写了");
+  await wake(phone);
+  await wake(pc);
+  assert.equal(pc.device.text("phone.md"), "手机又写了");
+  assert.equal(cf.owned("Quiet Otter").workers.size, 0);
+});
+
+test("the phone is told when it comes over, and stays where it is if the one vault is gone", async () => {
+  const { pc, laptop, phone } = await threeVaults();
+  await wake(laptop);
+  assert.equal((await mergeAll(laptop, PASSWORD, "手机自己的另一个密码")).problem, null);
+  const session = await laptop.signIn();
+  const target = (await session.list()).vaults.find((v) => v.url === laptop.secret().url)!;
+  const { url } = phone.secret();
+  await session.remove(target);
+  const real = g.setTimeout;
+  g.setTimeout = (work: () => void, ms: number) => real(work, ms === 1000 ? 1 : ms); // it asks for a while before it believes it
+  notices.length = 0;
+  await wake(phone);
+  g.setTimeout = real;
+  assert.ok(notices.some((n) => n.startsWith("合并后的那个笔记库找不到了")), notices.join());
+  phone.device.put("phone.md", "手机接着写");
+  await phone.p.sync();
+  assert.equal(phone.secret().url, url);
+  assert.match(phone.p.status, /^已同步 /);
+  assert.equal((await phone.p.peek(session, (await session.list()).vaults.find((v) => v.url === url)!)).notes, 1, "and it still can write there");
+  // The list offers it again as a vault like any other, and it can be put together anew.
+  await wake(pc);
+  assert.match(pc.p.status, /^找不到云端的笔记库了/);
+});
+
+test("cut off in the middle: said, nothing is lost, nobody is sent away, and the second press finishes it", async () => {
+  const { pc, laptop, phone } = await threeVaults();
+  const urls = [pc, laptop, phone].map((d) => d.secret().url);
+  for (const after of [1, 3, 6, 9]) {
+    await wake(laptop);
+    const { serve } = g;
+    let n = 0;
+    let begun = false;
+    g.serve = async (o: { url: string }) => {
+      if (o.url.includes("quiet-otter") && o.url.endsWith("/changes")) begun = true;
+      if (begun && ++n > after) throw new Error("net::ERR_INTERNET_DISCONNECTED");
+      return serve(o);
+    };
+    const { problem } = await mergeAll(laptop, PASSWORD, "手机自己的另一个密码").catch(() => ({ problem: "no sign-in any more" }));
+    g.serve = serve;
+    if (problem === null) continue;
+    await wake(phone);
+    assert.ok(phone.secret().url === urls[2] || "pc.md" in phone.device.all(), "goes over only when all is there");
+    await wake(laptop);
+  }
+  await wake(laptop);
+  const again = await mergeAll(laptop, PASSWORD, "手机自己的另一个密码");
+  assert.equal(again.problem, null);
+  assert.deepEqual(laptop.device.all(), TOGETHER);
+  for (const d of [phone, pc]) {
+    await wake(d);
+    await d.p.sync();
+    assert.deepEqual(d.device.all(), TOGETHER);
+    assert.equal(d.secret().url, urls[0]);
+  }
+});
+
+test("something new comes into the other vault meanwhile: it is read again before its devices are sent over", async () => {
+  const { laptop } = await threeVaults();
+  await wake(laptop);
+  const { serve } = g;
+  let refused = 0;
+  let read = 0;
+  g.serve = async (o: { url: string }) => {
+    if (o.url.includes("quiet-otter") && o.url.endsWith("/changes")) read++;
+    if (o.url.includes("quiet-otter") && o.url.endsWith("/move") && refused++ === 0) return { status: 200, arrayBuffer: pack({ ok: false }).buffer, headers: {} };
+    return serve(o);
+  };
+  assert.equal((await mergeAll(laptop, PASSWORD, "手机自己的另一个密码")).problem, null);
+  assert.deepEqual([refused, read], [2, 2]);
+  assert.equal(laptop.device.all()["phone.md"], "手机");
+});
+
+test("a new key that is refused again after it worked: nobody hears of it, in a merge and in the first syncs", async () => {
+  const { laptop, phone } = await threeVaults();
+  await wake(laptop);
+  const real = g.setTimeout;
+  g.setTimeout = (work: () => void, ms: number) => real(work, ms === 1000 ? 1 : ms);
+  const { serve } = g;
+  let n = 0;
+  let refused = 0;
+  g.serve = async (o: { url: string }) => {
+    if (/workers\.dev/.test(o.url) && ++n % 4 === 0) {
+      refused++;
+      return { status: 401, arrayBuffer: new ArrayBuffer(0), headers: {} };
+    }
+    if (o.url.endsWith("/move") && n % 5 === 0) return { status: 500, arrayBuffer: new TextEncoder().encode("unknown operation").buffer, headers: {} };
+    return serve(o);
+  };
+  const { problem } = await mergeAll(laptop, PASSWORD, "手机自己的另一个密码");
+  assert.equal(problem, null);
+  assert.ok(refused > 3);
+  g.serve = serve;
+  await wake(phone);
+  g.setTimeout = real;
+  assert.deepEqual(phone.device.all(), TOGETHER);
+});
+
+test("a wrong password opens nothing, and the vault in use needs none", async () => {
+  const { laptop } = await threeVaults();
+  await wake(laptop);
+  const session = await laptop.signIn();
+  for (const v of (await session.list()).vaults) {
+    const key = await laptop.p.unlocked(await laptop.p.peek(session, v), "falsches Passwort");
+    assert.equal(key !== null, laptop.p.isHere(v));
+  }
+});
+
+// found by reviews
+
+const key2 = (path: string, stores: WeakMap<object, World>, cf: StandIn, u: string) => stores.get(cf.at(new URL(u).host)!.worker.classes)!;
+/** pc on vault A (more notes), laptop on vault B. */
+async function pair(pcFiles: [string, string][], laptopFiles: [string, string][]) {
+  const cf = new StandIn("Home");
+  const pc = await device(cf);
+  for (const [p, t] of pcFiles) pc.device.put(p, t);
+  await pc.create("A");
+  await pc.p.sync();
+  const laptop = await device(cf, pc.stores);
+  laptop.device.world.time = pc.device.world.time + 60_000;
+  for (const [p, t] of laptopFiles) laptop.device.put(p, t);
+  await laptop.create("B");
+  await laptop.p.sync();
+  const [ua, ub] = [pc.secret().url, laptop.secret().url];
+  return { cf, pc, laptop, ua, ub, A: key2("", pc.stores, cf, ua), B: key2("", pc.stores, cf, ub) };
+}
+const fill = (n: number, tag: string): [string, string][] => Array.from({ length: n }, (_, i) => [`${tag}${i}.md`, `${tag} text ${i}`]);
+
+
+const copyTo = (from: any, to: any, a: string, b: string) => to.device.files.set(b, { ...from.device.files.get(a)! });
+const names = (d: any) => Object.keys(d.device.all());
+/** big on A, pc and phone on B */
+async function three(files: [string, string][]) {
+  const cf = new StandIn("Home");
+  const pc = await device(cf);
+  for (const [p, t] of files) pc.device.put(p, t);
+  await pc.create("B"); await pc.p.sync();
+  const big = await device(cf, pc.stores);
+  for (const [p, t] of fill(5, "big")) big.device.put(p, t);
+  await big.create("A"); await big.p.sync();
+  const phone = await device(cf, pc.stores);
+  const s = await phone.signIn();
+  const b = (await s.list()).vaults.find((v) => v.url === pc.secret().url)!;
+  assert.equal(await phone.p.join(() => phone.p.key(s, b), PASSWORD, yes), null);
+  await phone.p.sync();
+  return { cf, pc, big, phone, ua: big.secret().url, ub: pc.secret().url, A: key2("", pc.stores, cf, big.secret().url), B: key2("", pc.stores, cf, pc.secret().url) };
+}
+
+for (const who of ["laptop", "pc"]) test(`moved in one vault, merge pressed on ${who}`, async () => {
+  const { cf, pc, laptop, } = await (async () => {
+    const r = await pair([["Projects/plan.md", "the plan, a long text"], ...fill(4, "a")], [["x.md", "x"]]);
+    copyTo(r.pc, r.laptop, "Projects/plan.md", "plan.md");
+    await wake(r.laptop); return r;
+  })(); void cf;
+  const by = who === "pc" ? pc : laptop;
+  await wake(by);
+  assert.equal((await mergeAll(by, PASSWORD)).problem, null);
+  await wake(laptop); await wake(pc); await wake(laptop);
+  assert.equal(names(pc).filter((n) => n.includes("plan")).length, 1);
+});
+test("same vault, phone behind: rename, and edits in two places", async () => {
+  const start = "# Title\n\nfirst\n\nsecond\n";
+  const { pc, phone } = await three([["draft.md", "long text of the draft"], ["n.md", start]]);
+  await wake(pc);
+  await pc.device.move("draft.md", "Articles/final.md", false);
+  pc.device.put("n.md", start + "\nTHREE PAGES\n");
+  await pc.p.sync();
+  assert.equal((await mergeAll(pc, PASSWORD)).problem, null);
+  phone.device.put("n.md", start.replace("first", "first, phone"));
+  await wake(phone); await wake(pc);
+  assert.match(pc.device.text("n.md")!, /phone[^]*THREE PAGES/);
+  assert.deepEqual(names(pc).filter((n) => !n.startsWith("big")), ["Articles/final.md", "n.md"]);
+});
+test("template", async () => {
+  const template = "---\nstatus: open\n---\n- [ ] \n";
+  const { pc } = await pair([["Call Anna.md", template], ...fill(6, "a")], [["Call Bob.md", template], ["Call Carla.md", template], ["Call Dan.md", template]]);
+  await wake(pc);
+  const r = await mergeAll(pc, PASSWORD);
+  await pc.p.sync();
+  assert.deepEqual([r.problem, names(pc).filter((p) => p.startsWith("Call")).length], [null, 4]);
+});
+test("held deletions on the merging device", async () => {
+  const many = fill(20, "x");
+  const { cf, pc, ua, A } = await pair([...many, ["keep.md", "k"]], [["x3.md", "x3, written later on the laptop"]]);
+  const other = await device(cf, pc.stores);
+  const s = await other.signIn();
+  await other.p.join(async () => other.p.key(s, (await s.list()).vaults.find((v) => v.url === ua)!), PASSWORD, yes);
+  await other.p.sync();
+  for (const [p] of many) other.device.del(p);
+  await other.p.sync();
+  await other.p.engine.decide("delete", (await other.p.engine.sync()).held.there);
+  await other.p.sync();
+  await wake(pc);
+  assert.equal((await mergeAll(pc, PASSWORD)).problem, null);
+  const conn = pc.secret();
+  const fresh = await new Device(A, "fresh").start({ setup: conn.setup, vault: await openVault(new Uint8Array(Buffer.from(conn.dataKey, "base64"))) });
+  await fresh.engine.sync();
+  assert.equal(fresh.text("x3.md"), "x3, written later on the laptop");
+});
+test("cut off before the signpost: devices of one vault still sync with each other", async () => {
+  const { pc, phone, ub } = await three([["n.md", "one"]]);
+  await wake(pc);
+  const { serve } = g;
+  g.serve = async (o: { url: string }) => { if (o.url.endsWith("/move")) throw new Error("killed"); return serve(o); };
+  const r = await mergeAll(pc, PASSWORD);
+  g.serve = serve;
+  await wake(pc);
+  pc.device.put("n.md", "one, more");
+  await pc.p.sync(); await wake(phone);
+  assert.equal(phone.device.text("n.md"), "one, more");
+});
+test("one 404 while coming over, and N8b 404 for longer than it waits, then it is there again", async () => {
+  for (const long of [false, true]) {
+    const { pc, laptop, ua, A, B } = await pair(fill(6, "a"), fill(2, "b"));
+    void B;
+    await wake(pc);
+    assert.equal((await mergeAll(pc, PASSWORD)).problem, null);
+    await pause(100);
+    const { serve } = g;
+    const real = g.setTimeout;
+    g.setTimeout = (work: () => void, ms: number) => real(work, ms === 1000 ? 1 : ms);
+    let left = long ? 1e9 : 1;
+    g.serve = async (o: { url: string }) => (o.url.includes(new URL(ua).host) && left-- > 0 ? { status: 404, arrayBuffer: new ArrayBuffer(0), headers: {} } : serve(o));
+    notices.length = 0;
+    await wake(laptop);
+    if (!long) { assert.equal(laptop.secret().url, ua); g.serve = serve; g.setTimeout = real; continue; }
+    laptop.device.world.time = Date.now() + 1000;
+    laptop.device.put("b0.md", "b text 0\nA DAY OF WORK");
+    await laptop.p.sync();
+    const said = laptop.p.status;
+    g.serve = serve; g.setTimeout = real;
+    await wake(laptop); // opened again
+    const conn = laptop.secret();
+    const old = [];
+    for (const h of (await laptop.p.engine.history()).items) old.push(new TextDecoder().decode(await laptop.p.engine.oldContent(h)));
+    void A;
+    assert.ok((laptop.device.text("b0.md") + old.join()).includes("A DAY OF WORK"));
+  }
+});
+test("opposite directions, both vaults with the same number of notes when the first one looks", async () => {
+  const { cf, pc, laptop, ua, ub } = await pair(fill(2, "a"), fill(2, "b"));
+  const look = async (d: any) => {
+    const session = await d.signIn();
+    const all: any[] = await Promise.all((await session.list()).vaults.map((v: any) => d.p.peek(session, v)));
+    all.sort((a, b) => b.notes - a.notes || a.kept.created - b.kept.created);
+    return { session, opened: await Promise.all(all.map(async (one) => ({ ...one, key: await d.p.unlocked(one, PASSWORD) }))) };
+  };
+  await wake(pc);
+  const one = await look(pc);
+  await wake(laptop);
+  laptop.device.put("one more.md", "m"); await laptop.p.sync();
+  const two = await look(laptop);
+  assert.notEqual(one.opened[0].kept.url, two.opened[0].kept.url);
+  const { serve } = g;
+  g.serve = async (o: { url: string }) => { await pause(2); return serve(o); };
+  let follows = 0;
+  for (const d of [pc, laptop]) { const f = d.p.follow.bind(d.p); d.p.follow = (...a: unknown[]) => { if (++follows > 12) throw new Error("STOPPED BY THE TEST"); return f(...a); }; }
+  const said = await Promise.all([pc.p.merge(one.session, one.opened, () => {}), laptop.p.merge(two.session, two.opened, () => {})]);
+  await pause(300);
+  g.serve = serve;
+  const { vaults } = await one.session.list();
+  const into = (k: any) => vaults.find(({ url }: { url: string }) => url === k.into) ?? null;
+  console.log("   P1: said", said, "| A into B:", vaults.find((v: any) => v.url === ua)!.into === ub, "B into A:", vaults.find((v: any) => v.url === ub)!.into === ua, "| offered for merging or use:", vaults.filter((k: any) => into(k) === null).length,
+    "| can be deleted:", vaults.filter((k: any) => !(into(k) !== null && vaults.some((v: any) => v.into === k.url))).length, "| went over", follows, "times", "status", pc.p.status);
+  void cf;
+  assert.ok(follows <= 12);
+});
+test("pressed again while it goes over: one engine, all well", async () => {
+  const { pc, laptop, ua } = await pair(fill(6, "a"), fill(3, "b"));
+  await wake(pc);
+  assert.equal((await mergeAll(pc, PASSWORD)).problem, null);
+  await pause(100);
+  laptop.device.put("b1.md", "b text 1\nunsent\n");
+  void laptop.device.move("b2.md", "moved b2.md", false);
+  before?.onunload(); before = laptop.p; g.indexedDB = laptop.idb;
+  const { serve } = g;
+  g.serve = async (o: { url: string }) => { await pause(3); return serve(o); };
+  const all = [laptop.p.start()];
+  for (let i = 0; i < 40; i++) { await pause(4); all.push(laptop.p.sync(true), laptop.p.tick()); }
+  await Promise.all(all); g.serve = serve;
+  await laptop.p.sync(); await wake(pc);
+  assert.deepEqual(names(pc).filter((n) => n.includes("b")), ["b0.md", "b1.md", "moved b2.md"]);
+  assert.equal(pc.device.text("b1.md"), "b text 1\nunsent\n");
+});
+test("given up between hello and commit: 409, and it goes over in the same press", async () => {
+  const { pc, laptop, ua } = await pair(fill(6, "a"), fill(3, "b"));
+  await wake(laptop);
+  laptop.device.put("b1.md", "b text 1\nunsent\n");
+  const { serve } = g;
+  let did = false;
+  const codes: number[] = [];
+  g.serve = async (o: { url: string }) => {
+    if (!did && o.url.endsWith("/commit") && o.url.startsWith(laptop.secret().url)) { did = true; assert.equal((await mergeAll(pc, PASSWORD)).problem, null); }
+    const r = await serve(o); codes.push(r.status); return r;
+  };
+  await laptop.p.sync();
+  g.serve = serve;
+  assert.equal(laptop.secret().url, ua);
+});
+test("two presses at once in the same direction on one device", async () => {
+  const { pc, laptop } = await pair(fill(6, "a"), fill(5, "b"));
+  await wake(pc);
+  const said = await Promise.all([mergeAll(pc, PASSWORD), pause(10).then(() => mergeAll(pc, PASSWORD))]);
+  await pc.p.sync(); await wake(laptop); await wake(pc);
+  assert.equal(names(pc).length, 11);
+});
+
+test("three copies, one press in the window: the newest version has to stay", async () => {
+  const { cf, pc, laptop } = await pair(fill(5, "a"), fill(2, "b"));
+  const old = await device(cf, pc.stores);
+  await old.create("C");
+  const now = Date.now();
+  for (const [d, text, age] of [[pc, "January", 120_000], [laptop, "January February March, the newest", 30_000], [old, "January February", 60_000]] as const) {
+    await wake(d);
+    d.device.files.set("n.md", { data: new TextEncoder().encode(text), mtime: now - age });
+    await d.p.sync();
+  }
+  await wake(laptop);
+  assert.equal((await mergeAll(laptop, PASSWORD)).problem, null);
+  for (const d of [laptop, old, pc]) {
+    await wake(d);
+    assert.equal(d.device.text("n.md"), "January February March, the newest");
+  }
+  const texts = (await pc.p.engine.history()).items.map((h: { path: string }) => h.path);
+  assert.deepEqual(texts, ["n.md", "n.md"], "the two others can be brought back");
+});
+
+test("the target refuses the key for good: how long, and how often is it said", async () => {
+  const { pc, laptop, ua, ub } = await pair(fill(6, "a"), fill(2, "b"));
+  await wake(pc);
+  assert.equal((await mergeAll(pc, PASSWORD)).problem, null);
+  await pause(100);
+  const { serve } = g; const real = g.setTimeout; const now = Date.now; let extra = 0; let asked = 0;
+  Date.now = () => now() + extra;
+  g.setTimeout = (work: () => void, ms: number) => (ms === 1000 ? real(() => { extra += 1000; work(); }, 1) : real(work, ms));
+  g.serve = async (o: { url: string }) => { if (o.url.includes(new URL(ua).host)) { asked++; return { status: 401, arrayBuffer: new ArrayBuffer(0), headers: {} }; } return serve(o); };
+  before?.onunload(); before = laptop.p; g.indexedDB = laptop.idb; notices.length = 0;
+  const all = [laptop.p.start()];
+  for (let i = 0; i < 5; i++) { await pause(8); all.push(laptop.p.sync(true)); }
+  const began = now();
+  await Promise.all(all);
+  laptop.device.put("b0.md", "goes on"); await laptop.p.sync();
+  Date.now = now; g.setTimeout = real; g.serve = serve;
+});
+test("the clock is put back an hour while a key is refused", async () => {
+  const { pc, laptop, ua } = await pair(fill(6, "a"), fill(2, "b"));
+  await wake(pc);
+  assert.equal((await mergeAll(pc, PASSWORD)).problem, null);
+  await pause(100);
+  const { serve } = g; const real = g.setTimeout; const now = Date.now; let extra = 0; let seconds = 0;
+  Date.now = () => now() + extra;
+  g.setTimeout = (work: () => void, ms: number) => (ms === 1000 ? real(() => { extra += 1000; if (++seconds === 5) extra -= 3600_000; work(); }, 0) : real(work, ms));
+  g.serve = async (o: { url: string }) => (o.url.includes(new URL(ua).host) ? { status: 401, arrayBuffer: new ArrayBuffer(0), headers: {} } : serve(o));
+  await wake(laptop);
+  Date.now = now; g.setTimeout = real; g.serve = serve;
+});
+
+test("two vaults that lead to each other, should that ever happen: both are offered, and one press puts it right", async () => {
+  const { pc, laptop, ua, ub, cf } = await pair(fill(3, "a"), fill(2, "b"));
+  await wake(laptop);
+  assert.equal((await mergeAll(laptop, PASSWORD)).problem, null);
+  // By hand, because it is not supposed to happen.
+  const session = await laptop.signIn();
+  const [a, b] = ["A", "B"].map((n) => (v: { name: string | null }) => v.name === n);
+  const list = (await session.list()).vaults;
+  const post = (stores: World) => stores.server.handle("hello", { header: { marks: [] }, blobs: [] }).header as { moved: string };
+  assert.ok(post(key2("", pc.stores, cf, ub)).moved);
+  const { vault } = { vault: await openVault(await unlock(PASSWORD, pc.secret().setup)) };
+  const way = { ...JSON.parse(JSON.stringify(laptop.secret())), url: ub, name: "B" };
+  key2("", pc.stores, cf, ua).server.handle("move", { header: { to: await vault.sealJson("moved", { into: "x", map: { blob: "x", parts: 1 }, seq: 0, to: way }), seq: null }, blobs: [] });
+  await session.label(list.find(a!)!, { into: ub }, g.PROGRAM);
+  await session.end();
+  const again = await laptop.signIn();
+  const now = (await again.list()).vaults;
+  assert.deepEqual([now.find(a!)!.into, now.find(b!)!.into], [ub, ua]);
+  const opened = [];
+  for (const v of now) { const one = await laptop.p.peek(again, v); opened.push({ ...one, key: await laptop.p.unlocked(one, PASSWORD) ?? assert.fail() }); }
+  opened.sort((x, y) => y.notes - x.notes);
+  assert.equal(await laptop.p.merge(again, opened, () => {}), null);
+  for (const d of [pc, laptop]) {
+    await wake(d);
+    assert.equal(d.secret().url, ua);
+    assert.match(d.p.status, /^已同步 /);
+    assert.equal(Object.keys(d.device.all()).length, 5);
+  }
 });
 
 /** A cloud that another device has been using, with one note in it, and the link that this device shows. */

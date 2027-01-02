@@ -62,7 +62,8 @@ export interface Change {
   values?: Record<string, unknown>;
   begin?: Unfinished;
   finish?: string;
-  reset?: boolean;
+  /** Forgets everything before, or with "notes" everything but the texts. */
+  reset?: boolean | "notes";
 }
 
 export interface State {
@@ -140,7 +141,7 @@ export async function openState(name: string, idb: IDBFactory = indexedDB): Prom
       tx.onabort = () => reject(tx.error ?? new Error("could not save sync memory"));
       const [entries, texts, values, unfinished] = STORES.map((s) => tx.objectStore(s)) as [IDBObjectStore, IDBObjectStore, IDBObjectStore, IDBObjectStore];
       // Unfinished writes stay: they may hold the only full copy of a note.
-      if (change.reset) for (const s of [entries, texts, values]) s.clear();
+      if (change.reset) for (const s of change.reset === "notes" ? [entries, values] : [entries, texts, values]) s.clear();
       for (const e of change.put ?? []) entries.put(e, e.id);
       for (const id of change.drop ?? []) {
         entries.delete(id);

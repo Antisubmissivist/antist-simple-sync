@@ -13,8 +13,11 @@ interface Binding { type: string; name: string; text?: string }
 export interface Program { code: string; compatibility_date: string; bindings: Binding[]; migrations: object }
 
 export interface Account { id: string; name: string }
-/** A vault in the account. `name` is null if it was made before vaults had names. */
-export interface Kept { account: Account; script: string; url: string; name: string | null; created: number; version: number }
+/**
+ * A vault in the account. `name` is null if it was made before vaults had names. `into` is the address of the
+ * vault that its notes were put into, or null.
+ */
+export interface Kept { account: Account; script: string; url: string; name: string | null; into: string | null; created: number; version: number }
 /** `unread` are accounts whose vaults could not be looked up. That must be said, or a vault seems to be missing. */
 export interface Found { vaults: Kept[]; accounts: Account[]; unread: Account[] }
 /** What a device needs in order to sync, besides the password. */
@@ -151,7 +154,7 @@ export class Session {
       });
       if (settings === null) return [];
       const text = (name: string) => settings.bindings.find((b) => b.name === name && b.type === "plain_text")?.text;
-      return [{ account, script: id, url: this.at.address(id, subdomain), name: text("VAULT_NAME") ?? null, created: Date.parse(created_on), version: Number(text("VERSION") ?? 1) }];
+      return [{ account, script: id, url: this.at.address(id, subdomain), name: text("VAULT_NAME") ?? null, into: text("MERGED_INTO") ?? null, created: Date.parse(created_on), version: Number(text("VERSION") ?? 1) }];
     }));
     return vaults.flat();
   }
@@ -175,18 +178,34 @@ export class Session {
    * A key of its own for this device; those of the others keep working. A cloud that still runs an older
    * program gets the one of this version with it, and the name, if it has none. Never an older program.
    */
-  async enter({ account, script, url, name, version }: Kept, program: Program, newName: string | null): Promise<Place> {
+  async enter(kept: Kept, program: Program, newName: string | null): Promise<Place> {
+    const { account, script, url, name, version } = kept;
+    const before = this.places.get(url);
+    if (before !== undefined && (newName === null || name !== null)) return before;
     const token = secret();
     const mine = key(`ACCESS_TOKEN_${hex(4)}`, token);
     const current = versionOf(program);
-    if (version < current || (version === current && name === null && newName !== null)) {
-      const called = name ?? newName;
-      // Without `migrations`: the store exists already, and stays as it is.
-      const { migrations: _, ...rest } = program;
-      await this.upload(account, script, { ...rest, bindings: [...program.bindings, ...(called === null ? [] : [named(called)]), mine], keep_bindings: ["secret_text"] });
-    } else await this.call("PUT", `${path(account, script)}/secrets`, mine);
+    if (version < current || (version === current && name === null && newName !== null)) await this.renew({ ...kept, name: name ?? newName }, program, mine);
+    else await this.call("PUT", `${path(account, script)}/secrets`, mine);
     await this.open(account, script);
-    return { url, token };
+    const place = { url, token };
+    this.places.set(url, place);
+    return place;
+  }
+  /** One key for each vault is enough for one sign-in, however often it is looked into. */
+  private readonly places = new Map<string, Place>();
+
+  /** Notes down for the list what a vault is called, or where its notes were put. */
+  async label(kept: Kept, about: Partial<Pick<Kept, "name" | "into">>, program: Program): Promise<void> {
+    await this.renew({ ...kept, ...about }, program);
+  }
+
+  /** The store and the keys stay as they are. A newer program than this one is left alone, without the label. */
+  private async renew({ account, script, name, into, version }: Kept, program: Program, ...more: Binding[]): Promise<void> {
+    if (version > versionOf(program)) return;
+    const { migrations: _, ...rest } = program;
+    const about = [...(name === null ? [] : [named(name)]), ...(into === null ? [] : [{ type: "plain_text", name: "MERGED_INTO", text: into }])];
+    await this.upload(account, script, { ...rest, bindings: [...program.bindings, ...about, ...more], keep_bindings: ["secret_text"] });
   }
 
   /** With all notes and their history. Nobody can bring it back. */

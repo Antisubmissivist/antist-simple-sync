@@ -5,7 +5,7 @@ import { isText } from "../core/resolve.ts";
 import type { Account, Found, Kept, Place, Session } from "./cloudflare.ts";
 import { type Page, REPOSITORY } from "./docs.ts";
 import type SimpleSync from "./main.ts";
-import { docs, explain, NEW_KEY, type Questions, stamp, t } from "./main.ts";
+import { docs, explain, isRound, NEW_KEY, type Opened, type Questions, stamp, t } from "./main.ts";
 
 /** One row of the settings. Obsidian's settings search finds it by name, description and aliases. */
 interface Row extends SettingDefinitionRender { render: (row: Setting) => void | (() => void) }
@@ -239,8 +239,10 @@ export class VaultsModal extends Modal {
   override onOpen(): void {
     void this.show();
   }
+  /** A merge that is under way needs the sign-in to the end, even if the window is closed meanwhile. */
+  private busy: Promise<unknown> = Promise.resolve();
   override onClose(): void {
-    void this.session.end();
+    void this.busy.then(() => this.session.end());
   }
 
   private async show(): Promise<void> {
@@ -264,12 +266,29 @@ export class VaultsModal extends Modal {
     const vaults = found.vaults.filter(({ url }) => !this.gone.has(url));
     if (unread.length > 0) contentEl.createEl("p", { text: t.vaultsUnread(unread.map(({ name }) => name).join(", ")), cls: "mod-warning" });
     if (vaults.length === 0) contentEl.createEl("p", { text: t.vaultsNone });
+    // What was put into a vault that is not there any more is a vault like any other.
+    const ways = new Map(vaults.flatMap(({ url, into }) => (into !== null && vaults.some((v) => v.url === into) ? [[url, into] as const] : [])));
+    const into = (kept: Kept) => (isRound(kept.url, ways) ? null : vaults.find(({ url }) => url === ways.get(kept.url)) ?? null);
+    const open = vaults.filter((kept) => into(kept) === null);
+    if (open.length > 1) {
+      new Setting(contentEl).setName(t.mergeMany(open.length)).setDesc(t.mergeManyDesc).addButton((b) => b.setButtonText(t.merge).setCta().onClick(() => {
+        new MergeModal(plugin, this.session, open, accounts.length > 1, (work) => {
+          this.busy = work;
+        }, () => void this.show()).open();
+      }));
+    }
     for (const kept of vaults) {
       const isHere = plugin.isHere(kept);
-      const facts = [...(isHere ? [t.vaultHere] : []), t.vaultMade(stamp(kept.created).slice(0, 10)), ...(accounts.length > 1 ? [kept.account.name] : [])];
+      const target = into(kept);
+      const facts = [...(target === null ? [] : [t.mergedInto(nameOf(target))]), ...(isHere ? [t.vaultHere] : []), t.vaultMade(stamp(kept.created).slice(0, 10)), ...(accounts.length > 1 ? [kept.account.name] : [])];
       const row = new Setting(contentEl).setName(nameOf(kept)).setDesc(facts.join(" · "));
-      if (!isHere) row.addButton((b) => b.setButtonText(plugin.connected ? t.move : t.use).setCta().onClick(() => this.choose(kept)));
-      row.addButton((b) => b.setButtonText(t.remove).setDestructive().onClick(() => new RemoveModal(plugin, this.session, kept, () => {
+      if (!isHere && target === null) {
+        row.addButton((b) => {
+          b.setButtonText(plugin.connected ? t.move : t.use).onClick(() => this.choose(kept));
+          if (open.length === 1) b.setCta();
+        });
+      }
+      row.addButton((b) => b.setButtonText(t.remove).setDestructive().onClick(() => new RemoveModal(plugin, this.session, kept, target, vaults.filter((v) => v.into === kept.url), () => {
         this.gone.add(kept.url);
         void this.show();
       }).open()));
@@ -334,25 +353,118 @@ class NewModal extends Modal {
   }
 }
 
+/** All vaults into one: a password and one button. */
+class MergeModal extends Modal {
+  constructor(plugin: SimpleSync, session: Session, vaults: Kept[], withAccount: boolean, busy: (work: Promise<unknown>) => void, done: () => void) {
+    super(plugin.app);
+    const { contentEl } = this;
+    this.setTitle(t.merge);
+    const looking = contentEl.createEl("p", { text: t.mergeLooking });
+    void Promise.all(vaults.map((kept) => plugin.peek(session, kept))).then((all) => {
+      looking.remove();
+      this.ask(plugin, session, all, withAccount, busy, done);
+    }, (e: unknown) => {
+      looking.setText(explain(e));
+      looking.addClass("mod-warning");
+    });
+  }
+
+  private ask(plugin: SimpleSync, session: Session, all: Opened[], withAccount: boolean, busy: (work: Promise<unknown>) => void, done: () => void): void {
+    const { contentEl } = this;
+    // The most notes stay where they are. Every device that looks comes to the same answer.
+    all.sort((a, b) => b.notes - a.notes || a.kept.created - b.kept.created);
+    contentEl.createEl("p", { text: t.mergeText });
+    contentEl.createEl("p", { text: t.mergeApart });
+    const here = plugin.app.vault.getFiles().length;
+    if (!plugin.connected && here > 0) contentEl.createEl("p", { text: t.mergeHere(here) });
+    const label = ({ kept }: Opened) => (withAccount ? `${nameOf(kept)} · ${kept.account.name}` : nameOf(kept));
+    const chosen = new Set(all.filter(({ setup }) => setup !== null));
+    const describe: (() => void)[] = [];
+    for (const one of all) {
+      const row = new Setting(contentEl).setName(label(one));
+      if (one.setup === null) {
+        row.setDesc(t.mergeEmpty);
+        continue;
+      }
+      describe.push(() => row.setDesc([t.mergeFiles(one.notes), ...([...all].find((o) => chosen.has(o)) === one ? [t.mergeTarget] : [])].join(" · ")));
+      row.addToggle((toggle) => toggle.setValue(true).onChange((on) => {
+        if (on) chosen.add(one);
+        else chosen.delete(one);
+        describe.forEach((show) => show());
+      }));
+    }
+    describe.forEach((show) => show());
+    let password = "";
+    const own = new Map<Opened, string>();
+    passwordRow(contentEl, t.mergePassword, t.mergePasswordDesc, (v) => (password = v));
+    const more = contentEl.createDiv();
+    const progress = contentEl.createEl("p");
+    submit(contentEl, t.merge, t.merging, async () => {
+      const list = all.filter((one) => chosen.has(one));
+      if (list.length < 2) return t.mergeTooFew;
+      const opened: (Opened & { key: Uint8Array })[] = [];
+      const shut: Opened[] = [];
+      for (const one of list) {
+        const key = await plugin.unlocked(one, own.get(one) || password);
+        if (key === null) shut.push(one);
+        else opened.push({ ...one, key });
+      }
+      if (shut.length > 0) {
+        for (const one of shut) {
+          if (own.has(one)) continue;
+          own.set(one, "");
+          passwordRow(more, t.mergePasswordOf(label(one)), "", (v) => own.set(one, v));
+        }
+        return t.mergePasswordWrong(shut.map(label).join(", "));
+      }
+      const work = plugin.merge(session, opened, (text) => progress.setText(text));
+      busy(work);
+      const problem = await work;
+      progress.setText("");
+      if (problem === null) {
+        this.close();
+        new Notice(t.mergeDone(plugin.app.vault.getFiles().length), 0);
+      }
+      done();
+      return problem;
+    });
+  }
+}
+
 /** The one thing here that cannot be undone: it says how much is at stake, and wants the name typed. */
 class RemoveModal extends Modal {
-  constructor(plugin: SimpleSync, session: Session, kept: Kept, done: () => void) {
+  /** `before` were put into this one, and lead through it to where it was put itself. */
+  constructor(plugin: SimpleSync, session: Session, kept: Kept, into: Kept | null, before: Kept[], done: () => void) {
     super(plugin.app);
     const name = kept.name ?? kept.script;
     this.setTitle(t.removeTitle(name));
-    const count = this.contentEl.createEl("p", { text: t.removeCounting });
-    void plugin.countIn(session, kept).then((n) => count.setText(t.removeCount(n)), () => count.setText(t.removeUncounted));
-    this.contentEl.createEl("p", { text: t.removeText });
-    if (plugin.isHere(kept)) this.contentEl.createEl("p", { text: t.removeHere, cls: "mod-warning" });
+    if (into !== null && before.length > 0) {
+      this.contentEl.createEl("p", { text: t.removeFirst(before.map(nameOf).join(", ")), cls: "mod-warning" });
+      return;
+    }
     let typed = "";
     let isSame = () => {};
-    new Setting(this.contentEl).setName(t.removeType).setDesc(name).addText((input) => input.onChange((v) => {
-      typed = v;
-      isSame();
-    }));
+    if (into !== null) {
+      // Its notes are safe in the other one, so there is nothing to type.
+      this.contentEl.createEl("p", { text: t.removeMerged(nameOf(into)) });
+      typed = name;
+    } else {
+      const count = this.contentEl.createEl("p", { text: t.removeCounting });
+      void plugin.peek(session, kept).then(({ notes }) => count.setText(t.removeCount(notes)), () => count.setText(t.removeUncounted));
+      this.contentEl.createEl("p", { text: t.removeText });
+    }
+    if (plugin.isHere(kept)) this.contentEl.createEl("p", { text: t.removeHere, cls: "mod-warning" });
+    if (into === null) {
+      new Setting(this.contentEl).setName(t.removeType).setDesc(name).addText((input) => input.onChange((v) => {
+        typed = v;
+        isSame();
+      }));
+    }
     const row = new Setting(this.contentEl);
     row.addButton((b) => {
-      isSame = () => b.setDisabled(typed.trim() !== name.trim());
+      isSame = () => {
+        b.setDisabled(typed.trim() !== name.trim());
+      };
       isSame();
       b.setButtonText(t.removeForGood).setDestructive().onClick(async () => {
         if (typed.trim() !== name.trim()) return;

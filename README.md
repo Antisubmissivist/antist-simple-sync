@@ -24,6 +24,8 @@ If you would rather not sign in on a device, choose "Show QR code" or "Copy link
 
 Under "Vaults in the cloud" in the settings you can see all vaults in your account, add one, move this device to another one, or delete one. Deleting removes the notes and their history from the cloud for good, which is why the name has to be typed; the notes on your devices stay. Vaults that earlier versions of the plugin made are found too. Joining one gives it the current server program, and devices that already use it stay connected.
 
+If there is more than one vault, usually by mistake, "Merge into one" at the top of that list puts them together. The vault with the most files takes in the others. Notes that are missing are added; of two notes with the same name but different content, the one changed later stays and the other goes into the history for good. No note is deleted, and the other devices come over by themselves the next time they sync, as soon as they have version 1.7.0; until then they stop and report a problem. The vaults that were put in stay in the list, marked, until you delete them; their own history is not put in. A vault that is meant to be separate can be switched off first.
+
 The plugin signs in through [Cloudflare's OAuth](https://developers.cloudflare.com/fundamentals/oauth/). It never sees your Cloudflare password. Cloudflare has no permission that is limited to single Workers a plugin made itself, so the page asks for all Workers in the accounts you select. The plugin only works with Workers named `antist-simple-sync` that hold a vault, keeps the sign-in in memory, and gives it back when you close the list.
 
 ### By hand
@@ -47,7 +49,7 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 电脑和手机上的 Obsidian 笔记自动保持一致，存在你自己的 Cloudflare 账号里。笔记先在设备上加密再上传，云端看不懂。两边改了不同地方会合成一篇；改了同一句，留后改的，另一句放进历史记录。不会生成冲突副本。
 
-在插件设置里点“登录 Cloudflare”，到自动打开的网页上登录并授权，就会回到 Obsidian，看到账号里的笔记库。第一台设备点“新建”，起个名字，设一个密码；其他设备登录同一个账号，选同一个笔记库，输同一个密码。不想登录的设备，可以扫二维码或用链接。在设置的“云端的笔记库”里，可以新建、换一个或删除；删除后云端的笔记和历史找不回来，设备上的笔记还在。忘了密码，云端的笔记谁也打不开。主题、插件和设置不同步。手机只在 Obsidian 打开时同步。
+在插件设置里点“登录 Cloudflare”，到自动打开的网页上登录并授权，就会回到 Obsidian，看到账号里的笔记库。第一台设备点“新建”，起个名字，设一个密码；其他设备登录同一个账号，选同一个笔记库，输同一个密码。不想登录的设备，可以扫二维码或用链接。在设置的“云端的笔记库”里，可以新建、换一个或删除。账号里有好几个笔记库时，点“合成一个”，就会合到文件最多的那个里：缺的笔记加进去，同名但内容不同的留下后改的，另一份一直留在历史记录里，不删任何笔记；其他设备更新到 1.7.0 后会自动换过来。删除笔记库后云端的笔记和历史找不回来，设备上的笔记还在。忘了密码，云端的笔记谁也打不开。主题、插件和设置不同步。手机只在 Obsidian 打开时同步。
 
 想马上同步，就点圆箭头：电脑上在左侧栏，手机上在每篇笔记的右上角。手机上箭头中间有对勾，表示已经同步；有斜杠，表示出了问题，点一下就能看到原因。在手机上把笔记往下拉也会同步；想让下拉做别的事，可以在 Obsidian 设置里改“下拉命令”。
 
@@ -59,7 +61,7 @@ If you would rather put the server into your account yourself, you need [Node.js
 
 パソコンとスマートフォンの Obsidian のノートを自動で同じ状態に保ちます。保存先は自分の Cloudflare アカウントです。ノートはデバイス上で暗号化してから送信するため、クラウド側では読めません。両方のデバイスで別の場所を編集した場合はひとつにまとめ、同じ文を編集した場合は後から編集したほうを残し、もう一方は履歴に入れます。競合コピーは作りません。
 
-プラグインの設定で「Cloudflare にログイン」を押し、開いたページでログインして許可すると、Obsidian に戻り、アカウントにある保管庫の一覧が表示されます。1 台目では「新しく作る」を押し、名前とパスワードを決めます。ほかのデバイスでは同じアカウントでログインし、同じ保管庫を選んで、同じパスワードを入力します。ログインしたくないデバイスでは、QR コードかリンクも使えます。設定の「クラウドの保管庫」では、保管庫を新しく作る、切り替える、削除することができます。削除すると、クラウドのノートと履歴は元に戻せませんが、デバイスのノートは残ります。パスワードを忘れると、クラウドのノートは誰にも開けません。テーマ、プラグイン、設定は同期しません。スマートフォンでは Obsidian を開いている間だけ同期します。
+プラグインの設定で「Cloudflare にログイン」を押し、開いたページでログインして許可すると、Obsidian に戻り、アカウントにある保管庫の一覧が表示されます。1 台目では「新しく作る」を押し、名前とパスワードを決めます。ほかのデバイスでは同じアカウントでログインし、同じ保管庫を選んで、同じパスワードを入力します。ログインしたくないデバイスでは、QR コードかリンクも使えます。設定の「クラウドの保管庫」では、保管庫を新しく作る、切り替える、削除することができます。保管庫が複数あるときは「ひとつにまとめる」を押すと、ファイルが最も多い保管庫にまとまります。足りないノートは追加し、同じ名前で内容の違うノートは後から編集したほうを残して、もう一方は履歴にずっと保存します。ノートは削除しません。ほかのデバイスは、1.7.0 に更新すると自動で切り替わります。削除すると、クラウドのノートと履歴は元に戻せませんが、デバイスのノートは残ります。パスワードを忘れると、クラウドのノートは誰にも開けません。テーマ、プラグイン、設定は同期しません。スマートフォンでは Obsidian を開いている間だけ同期します。
 
 すぐに同期したいときは丸い矢印を押します。パソコンでは左のバー、スマートフォンでは各ノートの右上にあります。スマートフォンでは、矢印の中にチェックがあれば同期済み、斜線があれば問題が起きています。押すと理由が表示されます。スマートフォンでは、ノートを下に引っ張っても同期します。別の動作にしたい場合は、Obsidian の設定の「プルダウンコマンド」で変更できます。
 

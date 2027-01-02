@@ -10,6 +10,7 @@ import { fakeCloudflare } from "./fake-cloudflare.mjs";
 const [root, port, language = "zh", pictures] = process.argv.slice(2);
 const t = wordsFor(language);
 const PASSWORD = "一个好记的长密码";
+const OTHER_PASSWORD = "又一个好记的长密码";
 const step = async (name, work) => {
   await work();
   console.log(`OK  ${name} (${Math.round(performance.now() / 1000)}s)`);
@@ -32,7 +33,7 @@ const typeIn = (app, title, values) => app.run((title, values) => {
   const m = [...document.querySelectorAll(".modal")].filter((m) => m.querySelector(".modal-title")?.textContent === title).at(-1);
   values.forEach((v, i) => {
     if (v === null) return;
-    const input = m.querySelectorAll("input")[i];
+    const input = m.querySelectorAll("input:not([type=checkbox])")[i];
     input.value = v;
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
@@ -200,7 +201,7 @@ try {
     await write(other, "only-here.md", "zwei\n");
     await sync(other);
     await manage(other);
-    assert.deepEqual(await names(other), ["Notes", "Zwei", t.newVault]);
+    assert.deepEqual(await names(other), [t.mergeMany(2), "Notes", "Zwei", t.newVault]);
     await shot("7-two", other);
     await press(other, t.vaults, t.move, [], "Notes");
     await until("the question", () => shown(other, t.moveTitle));
@@ -229,12 +230,62 @@ try {
     assert.equal(workers().size, 1);
     await same(4);
   });
+  await step("one more by mistake, with another password: one button on the first device puts both together", async () => {
+    await closeTop(pc);
+    await manage(other);
+    await press(other, t.vaults, t.makeNew);
+    await until("the form", () => shown(other, t.newVault));
+    await press(other, t.newVault, t.makeNew, ["Drei", OTHER_PASSWORD, OTHER_PASSWORD]);
+    await until("the third vault", () => workers().size === 2);
+    await synced(other);
+    await write(other, "third.md", "drei\n");
+    await write(other, "a.md", "a.md\nlater, on the other one\n");
+    await sync(other);
+    for (const n of ["more.md", "even more.md"]) await write(pc, n, `${n}\n`); // so that the first one holds the most
+    await sync(pc);
+    assert.equal((await files(pc))["third.md"], undefined);
+    await manage(pc);
+    assert.deepEqual(await names(pc), [t.mergeMany(2), "Notes", "Drei", t.newVault]);
+    await shot("9-many");
+    await press(pc, t.vaults, t.merge);
+    await until("how much is in them", async () => (await shown(pc, t.merge))?.includes(t.mergeTarget));
+    await shot("10-merge");
+    await press(pc, t.merge, t.merge, [PASSWORD]);
+    await until("the other password is asked for", async () => (await shown(pc, t.merge)).includes(t.mergePasswordOf("Drei · Home")));
+    assert.ok((await shown(pc, t.merge)).includes(t.mergePasswordWrong("Drei · Home")));
+    await shot("11-password");
+    await press(pc, t.merge, t.merge, [PASSWORD, OTHER_PASSWORD]);
+    await until("the end", async () => (await shown(pc, t.merge)) === null);
+    await until("the notes", async () => (await files(pc))["third.md"] !== undefined);
+    const here = await files(pc);
+    assert.deepEqual([here["third.md"], here["a.md"], Object.keys(here).length], ["drei\n", "a.md\nlater, on the other one\n", 7]);
+    assert.ok(await pc.run((text) => [...document.querySelectorAll(".notice")].some((n) => n.innerText.includes(text)), t.mergeDone(7)));
+  });
+  await step("the other device comes over by itself, and says so", async () => {
+    await plug(other, (p) => p.sync());
+    await until("the message", () => other.run((text) => [...document.querySelectorAll(".notice")].some((n) => n.innerText.includes(text)), t.followed("Notes")));
+    await synced(other);
+    await same(7);
+  });
+  await step("what was put in is marked, and needs no typing to be deleted", async () => {
+    await press(pc, t.vaults, t.refresh);
+    await until("the mark", async () => (await shown(pc, t.vaults))?.includes(t.mergedInto("Notes")));
+    assert.deepEqual(await names(pc), ["Notes", "Drei", t.newVault]);
+    await shot("12-merged");
+    await press(pc, t.vaults, t.remove, [], "Drei");
+    const window_ = t.removeTitle("Drei");
+    assert.ok((await shown(pc, window_)).includes(t.removeMerged("Notes")));
+    await press(pc, window_, t.removeForGood);
+    await until("the shorter list", async () => (await names(pc)).join() === ["Notes", t.newVault].join());
+    assert.equal(workers().size, 1);
+    await same(7);
+  });
   await step("deleting the one in use: this device stops, the other one is told, and all notes stay", async () => {
     const before = await files(pc);
     await press(pc, t.vaults, t.remove, [], "Notes");
     const window_ = t.removeTitle("Notes");
     assert.ok((await shown(pc, window_)).includes(t.removeHere));
-    await until("the number", async () => (await shown(pc, window_)).includes(t.removeCount(4)));
+    await until("the number", async () => (await shown(pc, window_)).includes(t.removeCount(7)));
     await press(pc, window_, t.removeForGood, ["Notes"]);
     await until("the empty list", async () => (await shown(pc, t.vaults))?.includes(t.vaultsNone));
     assert.equal(await plug(pc, (p) => p.connected), false);
@@ -258,7 +309,7 @@ try {
     await until("whether it is the same vault", () => shown(other, t.joinTitle));
     await press(other, t.joinTitle, t.joinYes);
     await until("the move", () => plug(other, (p, link) => p.connected && p.link === link, link));
-    await same(4);
+    await same(7);
     await plug(other, (p) => p.disconnect());
     await start(other);
     await press(other, t.connectDevice, t.join);
@@ -267,7 +318,7 @@ try {
     await until("whether it is the same vault", () => shown(other, t.joinTitle));
     await press(other, t.joinTitle, t.joinYes);
     await until("the connection", () => plug(other, (p) => p.connected));
-    await same(4);
+    await same(7);
   });
 } catch (e) {
   console.log(account.asked.slice(-12).join("\n"));
